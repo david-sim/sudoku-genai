@@ -1,0 +1,58 @@
+.sudoku-cell {
+  width: 100%;
+  height: 100%;
+  aspect-ratio: 1;
+  text-align: center;
+  font-size: clamp(0.8rem, 3vw, 1.5rem);
+  font-weight: 500;
+  border: 1px solid #ccc;
+  background-color: white;
+  color: #333;
+  transition: all 0.2s ease;
+}
+
+.sudoku-cell:focus {
+  outline: 2px solid #646cff;
+  outline-offset: -2px;
+  background-color: #f0f0ff;
+}
+
+.sudoku-cell.fixed {
+  background-color: #e8e8e8;
+  color: #000;
+  font-weight: 700;
+  cursor: not-allowed;
+}
+
+.sudoku-cell.highlighted {
+  background-color: #fffacd;
+}
+
+.sudoku-cell:not(.fixed):hover {
+  background-color: #f8f8f8;
+}
+
+@media (prefers-color-scheme: dark) {
+  .sudoku-cell {
+    background-color: #2a2a2a;
+    color: #fff;
+    border-color: #444;
+  }
+
+  .sudoku-cell.fixed {
+    background-color: #1a1a1a;
+    color: #fff;
+  }
+
+  .sudoku-cell:focus {
+    background-color: #3a3a5a;
+  }
+
+  .sudoku-cell.highlighted {
+    background-color: #4a4a2a;
+  }
+
+  .sudoku-cell:not(.fixed):hover {
+    background-color: #333;
+  }
+}

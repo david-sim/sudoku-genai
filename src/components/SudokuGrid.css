@@ -1,0 +1,69 @@
+.sudoku-grid-container {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  padding: 1rem;
+  width: 100%;
+}
+
+.sudoku-grid {
+  display: grid;
+  gap: 0;
+  border: 3px solid #000;
+  background-color: #000;
+  max-width: min(90vw, 90vh);
+  margin: 0 auto;
+}
+
+.sudoku-grid.size-4 {
+  grid-template-columns: repeat(4, 1fr);
+}
+
+.sudoku-grid.size-6 {
+  grid-template-columns: repeat(6, 1fr);
+}
+
+.sudoku-grid.size-9 {
+  grid-template-columns: repeat(9, 1fr);
+}
+
+.sudoku-grid.size-12 {
+  grid-template-columns: repeat(12, 1fr);
+}
+
+.sudoku-grid.size-16 {
+  grid-template-columns: repeat(16, 1fr);
+}
+
+.cell-wrapper {
+  position: relative;
+}
+
+.cell-wrapper.thick-top {
+  border-top: 2px solid #000;
+}
+
+.cell-wrapper.thick-left {
+  border-left: 2px solid #000;
+}
+
+@media (max-width: 768px) {
+  .sudoku-grid-container {
+    padding: 0.5rem;
+  }
+}
+
+@media (prefers-color-scheme: dark) {
+  .sudoku-grid {
+    border-color: #666;
+    background-color: #666;
+  }
+
+  .cell-wrapper.thick-top {
+    border-top-color: #666;
+  }
+
+  .cell-wrapper.thick-left {
+    border-left-color: #666;
+  }
+}
