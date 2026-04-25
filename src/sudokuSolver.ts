@@ -1,27 +1,12 @@
-import { GridSize, Difficulty } from './types';
+import { GridSize } from './types';
 
 export class SudokuSolver {
   private grid: number[][];
   private size: number;
-  private boxSize: number;
 
   constructor(grid: number[][], size: GridSize) {
     this.grid = grid;
     this.size = size;
-    this.boxSize = this.getBoxSize(size);
-  }
-
-  private getBoxSize(size: GridSize): number {
-    // For standard Sudoku, box sizes are:
-    // 4x4 -> 2x2, 6x6 -> 2x3, 9x9 -> 3x3, 12x12 -> 3x4, 16x16 -> 4x4
-    const boxSizes: Record<GridSize, number> = {
-      4: 2,
-      6: 2,
-      9: 3,
-      12: 3,
-      16: 4,
-    };
-    return boxSizes[size];
   }
 
   private getBoxHeight(size: GridSize): number {
@@ -29,8 +14,6 @@ export class SudokuSolver {
       4: 2,
       6: 2,
       9: 3,
-      12: 3,
-      16: 4,
     };
     return heights[size];
   }
@@ -40,8 +23,6 @@ export class SudokuSolver {
       4: 2,
       6: 3,
       9: 3,
-      12: 4,
-      16: 4,
     };
     return widths[size];
   }

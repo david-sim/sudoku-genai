@@ -5,6 +5,8 @@ interface GameControlsProps {
   onNewGame: () => void;
   onCheckSolution: () => void;
   onReset: () => void;
+  onUndo: () => void;
+  canUndo: boolean;
   elapsedTime: number;
   isComplete: boolean;
 }
@@ -13,6 +15,8 @@ export const GameControls: React.FC<GameControlsProps> = ({
   onNewGame,
   onCheckSolution,
   onReset,
+  onUndo,
+  canUndo,
   elapsedTime,
   isComplete,
 }) => {
@@ -40,6 +44,13 @@ export const GameControls: React.FC<GameControlsProps> = ({
         </button>
         <button onClick={onReset} className="control-button reset">
           Reset
+        </button>
+        <button 
+          onClick={onUndo} 
+          className="control-button undo"
+          disabled={!canUndo}
+        >
+          Undo
         </button>
         <button onClick={onCheckSolution} className="control-button check">
           Check Solution

@@ -77,6 +77,23 @@
   box-shadow: 0 4px 8px rgba(255, 152, 0, 0.3);
 }
 
+.control-button.undo {
+  background-color: #9c27b0;
+  color: white;
+}
+
+.control-button.undo:hover:not(:disabled) {
+  background-color: #7b1fa2;
+  transform: translateY(-2px);
+  box-shadow: 0 4px 8px rgba(156, 39, 176, 0.3);
+}
+
+.control-button.undo:disabled {
+  background-color: #ccc;
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
 .control-button.check {
   background-color: #4caf50;
   color: white;

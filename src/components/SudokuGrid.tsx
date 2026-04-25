@@ -21,8 +21,6 @@ export const SudokuGrid: React.FC<SudokuGridProps> = ({
       4: { height: 2, width: 2 },
       6: { height: 2, width: 3 },
       9: { height: 3, width: 3 },
-      12: { height: 3, width: 4 },
-      16: { height: 4, width: 4 },
     };
     return dimensions[size];
   };
@@ -34,10 +32,16 @@ export const SudokuGrid: React.FC<SudokuGridProps> = ({
     return selectedCell.row === row || selectedCell.col === col;
   };
 
-  const shouldShowThickBorder = (row: number, col: number): string => {
+  const getCellClasses = (row: number, col: number): string => {
     const classes: string[] = [];
     if (row % boxDimensions.height === 0 && row !== 0) classes.push('thick-top');
     if (col % boxDimensions.width === 0 && col !== 0) classes.push('thick-left');
+    if ((col + 1) % boxDimensions.width === 0 && col !== size - 1) classes.push('thick-right');
+    if ((row + 1) % boxDimensions.height === 0 && row !== size - 1) classes.push('thick-bottom');
+    if (row === 0) classes.push('edge-top');
+    if (col === 0) classes.push('edge-left');
+    if (col === size - 1) classes.push('edge-right');
+    if (row === size - 1) classes.push('edge-bottom');
     return classes.join(' ');
   };
 
@@ -56,7 +60,7 @@ export const SudokuGrid: React.FC<SudokuGridProps> = ({
             {row.map((cell, colIndex) => (
               <div
                 key={`${rowIndex}-${colIndex}`}
-                className={`cell-wrapper ${shouldShowThickBorder(rowIndex, colIndex)}`}
+                className={`cell-wrapper ${getCellClasses(rowIndex, colIndex)}`}
               >
                 <SudokuCell
                   cell={cell}

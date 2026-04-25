@@ -4,19 +4,16 @@ import './GameSetup.css';
 
 interface GameSetupProps {
   onStartGame: (size: GridSize, difficulty?: Difficulty) => void;
-  isPremium: boolean;
 }
 
-export const GameSetup: React.FC<GameSetupProps> = ({ onStartGame, isPremium }) => {
+export const GameSetup: React.FC<GameSetupProps> = ({ onStartGame }) => {
   const [selectedSize, setSelectedSize] = useState<GridSize>(9);
   const [selectedDifficulty, setSelectedDifficulty] = useState<Difficulty>('easy');
 
-  const gridSizes: { size: GridSize; label: string; premium: boolean }[] = [
-    { size: 4, label: '4×4', premium: false },
-    { size: 6, label: '6×6', premium: false },
-    { size: 9, label: '9×9', premium: false },
-    { size: 12, label: '12×12', premium: true },
-    { size: 16, label: '16×16', premium: true },
+  const gridSizes: { size: GridSize; label: string }[] = [
+    { size: 4, label: '4×4' },
+    { size: 6, label: '6×6' },
+    { size: 9, label: '9×9' },
   ];
 
   const needsDifficulty = selectedSize >= 9;
@@ -37,26 +34,15 @@ export const GameSetup: React.FC<GameSetupProps> = ({ onStartGame, isPremium }) 
       <div className="setup-section">
         <h2>Grid Size</h2>
         <div className="grid-size-options">
-          {gridSizes.map(({ size, label, premium }) => {
-            const isDisabled = premium && !isPremium;
-            return (
-              <button
-                key={size}
-                className={`size-option ${selectedSize === size ? 'selected' : ''} ${
-                  isDisabled ? 'disabled' : ''
-                }`}
-                onClick={() => !isDisabled && setSelectedSize(size)}
-                disabled={isDisabled}
-              >
-                {label}
-                {premium && (
-                  <span className="premium-badge">
-                    {isPremium ? '⭐' : '🔒'}
-                  </span>
-                )}
-              </button>
-            );
-          })}
+          {gridSizes.map(({ size, label }) => (
+            <button
+              key={size}
+              className={`size-option ${selectedSize === size ? 'selected' : ''}`}
+              onClick={() => setSelectedSize(size)}
+            >
+              {label}
+            </button>
+          ))}
         </div>
       </div>
 
@@ -77,14 +63,6 @@ export const GameSetup: React.FC<GameSetupProps> = ({ onStartGame, isPremium }) 
               Hard
             </button>
           </div>
-        </div>
-      )}
-
-      {!isPremium && (
-        <div className="premium-info">
-          <p>
-            🌟 Upgrade to Premium to unlock 12×12 and 16×16 grids, plus AI-powered hints!
-          </p>
         </div>
       )}
 

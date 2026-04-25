@@ -10,7 +10,6 @@ import './App.css';
 function App() {
   const [gameState, setGameState] = useState<GameState | null>(null);
   const [initialGrid, setInitialGrid] = useState<Cell[][] | null>(null);
-  const [isPremium] = useState(false); // TODO: Integrate with payment system
 
   // Timer effect
   useEffect(() => {
@@ -33,20 +32,28 @@ function App() {
       grid,
       size,
       difficulty,
-      isPremium,
       startTime: Date.now(),
       elapsedTime: 0,
       isComplete: false,
+      moveHistory: [],
     };
     setGameState(newGameState);
     setInitialGrid(JSON.parse(JSON.stringify(grid))); // Deep copy
-  }, [isPremium]);
+  }, []);
 
   const handleCellChange = useCallback((row: number, col: number, value: number) => {
     if (!gameState) return;
 
     setGameState((prev) => {
       if (!prev) return prev;
+
+      const previousValue = prev.grid[row][col].value;
+      
+      // Only track move if value actually changed and cell is not fixed
+      const move: import('./types').Move | null = 
+        !prev.grid[row][col].isFixed && previousValue !== value
+          ? { row, col, previousValue, newValue: value }
+          : null;
 
       const newGrid = prev.grid.map((r, rIdx) =>
         r.map((cell, cIdx) => {
@@ -60,7 +67,12 @@ function App() {
       // Check if puzzle is complete
       const isComplete = checkCompletion(newGrid, prev.size);
 
-      return { ...prev, grid: newGrid, isComplete };
+      return { 
+        ...prev, 
+        grid: newGrid, 
+        isComplete,
+        moveHistory: move ? [...prev.moveHistory, move] : prev.moveHistory
+      };
     });
   }, [gameState]);
 
@@ -78,13 +90,25 @@ function App() {
     if (!gameState) return;
 
     const numberGrid = gameState.grid.map((row) => row.map((cell) => cell.value));
+    const allFilled = gameState.grid.every((row) => row.every((cell) => cell.value !== 0));
     const isValid = isGridValid(numberGrid, gameState.size);
 
-    if (isValid && gameState.grid.every((row) => row.every((cell) => cell.value !== 0))) {
+    if (allFilled && isValid) {
+      // Complete and correct
       alert('🎉 Congratulations! Your solution is correct!');
       setGameState((prev) => prev ? { ...prev, isComplete: true } : prev);
+    } else if (allFilled && !isValid) {
+      // Complete but has errors
+      alert('❌ Your puzzle is complete but contains errors. Check for conflicts in rows, columns, or boxes.');
+    } else if (!allFilled && isValid) {
+      // Incomplete but no errors so far
+      const filledCells = gameState.grid.flat().filter(cell => cell.value !== 0).length;
+      const totalCells = gameState.size * gameState.size;
+      const progress = Math.round((filledCells / totalCells) * 100);
+      alert(`✅ Looking good so far! No conflicts detected.\n\nProgress: ${filledCells}/${totalCells} cells (${progress}%)\n\nKeep going!`);
     } else {
-      alert('Not quite right. Keep trying!');
+      // Incomplete and has errors
+      alert('⚠️ There are conflicts in your current entries. Check for duplicate numbers in rows, columns, or boxes.');
     }
   }, [gameState]);
 
@@ -99,9 +123,35 @@ function App() {
         startTime: Date.now(),
         elapsedTime: 0,
         isComplete: false,
+        moveHistory: [],
       };
     });
   }, [initialGrid]);
+
+  const handleUndo = useCallback(() => {
+    if (!gameState || gameState.moveHistory.length === 0) return;
+
+    setGameState((prev) => {
+      if (!prev || prev.moveHistory.length === 0) return prev;
+
+      const lastMove = prev.moveHistory[prev.moveHistory.length - 1];
+      const newGrid = prev.grid.map((r, rIdx) =>
+        r.map((cell, cIdx) => {
+          if (rIdx === lastMove.row && cIdx === lastMove.col) {
+            return { ...cell, value: lastMove.previousValue };
+          }
+          return cell;
+        })
+      );
+
+      return {
+        ...prev,
+        grid: newGrid,
+        isComplete: false,
+        moveHistory: prev.moveHistory.slice(0, -1),
+      };
+    });
+  }, [gameState]);
 
   const handleBackToSetup = useCallback(() => {
     setGameState(null);
@@ -109,7 +159,7 @@ function App() {
   }, []);
 
   if (!gameState) {
-    return <GameSetup onStartGame={startNewGame} isPremium={isPremium} />;
+    return <GameSetup onStartGame={startNewGame} />;
   }
 
   return (
@@ -140,16 +190,12 @@ function App() {
           onNewGame={handleBackToSetup}
           onCheckSolution={handleCheckSolution}
           onReset={handleReset}
+          onUndo={handleUndo}
+          canUndo={gameState.moveHistory.length > 0}
           elapsedTime={gameState.elapsedTime}
           isComplete={gameState.isComplete}
         />
       </main>
-
-      {!isPremium && (
-        <footer className="app-footer">
-          <p>Want access to 12×12, 16×16, and AI-powered hints? Upgrade to Premium! 🌟</p>
-        </footer>
-      )}
     </div>
   );
 }

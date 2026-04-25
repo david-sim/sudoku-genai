@@ -94,9 +94,7 @@ export class SudokuGenerator {
     const removalRates: Record<GridSize, { easy?: number; hard?: number; default: number }> = {
       4: { default: 4 }, // Remove 4 out of 16 (25%)
       6: { default: 12 }, // Remove 12 out of 36 (33%)
-      9: { easy: 35, hard: 50 }, // Easy: 35/81 (43%), Hard: 50/81 (62%)
-      12: { easy: 60, hard: 90 }, // Easy: 60/144 (42%), Hard: 90/144 (62%)
-      16: { easy: 110, hard: 160 }, // Easy: 110/256 (43%), Hard: 160/256 (62%)
+      9: { easy: 35, hard: 50, default: 35 }, // Easy: 35/81 (43%), Hard: 50/81 (62%)
     };
 
     const rates = removalRates[this.size];

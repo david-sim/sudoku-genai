@@ -9,10 +9,11 @@
 .sudoku-grid {
   display: grid;
   gap: 0;
-  border: 3px solid #000;
+  border: 4px solid #000;
   background-color: #000;
   max-width: min(90vw, 90vh);
   margin: 0 auto;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
 }
 
 .sudoku-grid.size-4 {
@@ -27,24 +28,41 @@
   grid-template-columns: repeat(9, 1fr);
 }
 
-.sudoku-grid.size-12 {
-  grid-template-columns: repeat(12, 1fr);
-}
-
-.sudoku-grid.size-16 {
-  grid-template-columns: repeat(16, 1fr);
-}
-
 .cell-wrapper {
   position: relative;
 }
 
 .cell-wrapper.thick-top {
-  border-top: 2px solid #000;
+  border-top: 3px solid #000;
 }
 
 .cell-wrapper.thick-left {
-  border-left: 2px solid #000;
+  border-left: 3px solid #000;
+}
+
+.cell-wrapper.thick-right {
+  border-right: 3px solid #000;
+}
+
+.cell-wrapper.thick-bottom {
+  border-bottom: 3px solid #000;
+}
+
+/* Remove cell borders at grid edges so container border shows */
+.cell-wrapper.edge-top .sudoku-cell {
+  border-top-width: 0 !important;
+}
+
+.cell-wrapper.edge-left .sudoku-cell {
+  border-left-width: 0 !important;
+}
+
+.cell-wrapper.edge-right .sudoku-cell {
+  border-right-width: 0 !important;
+}
+
+.cell-wrapper.edge-bottom .sudoku-cell {
+  border-bottom-width: 0 !important;
 }
 
 @media (max-width: 768px) {
@@ -55,15 +73,24 @@
 
 @media (prefers-color-scheme: dark) {
   .sudoku-grid {
-    border-color: #666;
-    background-color: #666;
+    border-color: #888;
+    background-color: #888;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
   }
 
   .cell-wrapper.thick-top {
-    border-top-color: #666;
+    border-top-color: #888;
   }
 
   .cell-wrapper.thick-left {
-    border-left-color: #666;
+    border-left-color: #888;
+  }
+
+  .cell-wrapper.thick-right {
+    border-right-color: #888;
+  }
+
+  .cell-wrapper.thick-bottom {
+    border-bottom-color: #888;
   }
 }

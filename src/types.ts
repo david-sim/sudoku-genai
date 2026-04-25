@@ -1,4 +1,4 @@
-export type GridSize = 4 | 6 | 9 | 12 | 16;
+export type GridSize = 4 | 6 | 9;
 export type Difficulty = 'easy' | 'hard';
 
 export interface Cell {
@@ -8,14 +8,21 @@ export interface Cell {
   col: number;
 }
 
+export interface Move {
+  row: number;
+  col: number;
+  previousValue: number;
+  newValue: number;
+}
+
 export interface GameState {
   grid: Cell[][];
   size: GridSize;
   difficulty?: Difficulty;
-  isPremium: boolean;
   startTime: number;
   elapsedTime: number;
   isComplete: boolean;
+  moveHistory: Move[];
 }
 
 export interface SudokuConfig {
