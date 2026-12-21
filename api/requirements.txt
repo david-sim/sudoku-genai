@@ -1,0 +1,25 @@
+# sudoku-genai BFF — Python dependencies (T-003 foundation; T-010 owns the app)
+#
+# Pinned for reproducible Render builds. T-010 runs `pip install -r` in CI and
+# may only APPEND (e.g. google-auth if the Google token exchange is hand-rolled
+# instead of delegating to Supabase); version bumps go through the architect.
+
+# web framework / ASGI server (Render expects a listening server)
+fastapi==0.115.6
+uvicorn[standard]==0.32.1
+
+# validation + settings surface
+pydantic==2.10.4
+
+# Supabase REST / Google token exchange calls
+httpx==0.28.1
+
+# AES-256-GCM token encryption (api/lib/crypto.py)
+cryptography==44.0.0
+
+# direct Postgres (bff_private role) — async driver for FastAPI
+asyncpg==0.30.0
+
+# --- test-only (T-003 deterministic checks; CI may run `pip install .[dev]`) ---
+pytest==8.3.4
+pyyaml==6.0.2
