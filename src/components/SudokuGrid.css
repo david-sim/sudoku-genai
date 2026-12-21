@@ -1,13 +1,25 @@
+.sudoku-board {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1rem;
+  width: 100%;
+}
+
 .sudoku-grid-container {
   display: flex;
   justify-content: center;
   align-items: center;
   padding: 1rem;
   width: 100%;
+  /* Explicitly scrollable/pannable grid region (REQ-087): at 320 px the
+     page itself never scrolls horizontally; only this container does. */
+  overflow-x: auto;
 }
 
 .sudoku-grid {
-  display: grid;
+  display: flex;
+  flex-direction: column;
   gap: 0;
   border: 4px solid #000;
   background-color: #000;
@@ -16,53 +28,34 @@
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
 }
 
-.sudoku-grid.size-4 {
+/* Rows are grids themselves so the column template comes from the size
+   class; every row uses the identical template, which keeps the columns of
+   separate rows aligned without inline styles (strict style-src CSP). */
+.sudoku-row {
+  display: grid;
+  gap: 0;
+}
+
+.sudoku-grid.size-4 .sudoku-row {
   grid-template-columns: repeat(4, 1fr);
 }
 
-.sudoku-grid.size-6 {
+.sudoku-grid.size-6 .sudoku-row {
   grid-template-columns: repeat(6, 1fr);
 }
 
-.sudoku-grid.size-9 {
+.sudoku-grid.size-9 .sudoku-row {
   grid-template-columns: repeat(9, 1fr);
 }
 
-.cell-wrapper {
-  position: relative;
+.sudoku-grid.size-12 .sudoku-row {
+  grid-template-columns: repeat(12, 1fr);
 }
 
-.cell-wrapper.thick-top {
-  border-top: 3px solid #000;
-}
-
-.cell-wrapper.thick-left {
-  border-left: 3px solid #000;
-}
-
-.cell-wrapper.thick-right {
-  border-right: 3px solid #000;
-}
-
-.cell-wrapper.thick-bottom {
-  border-bottom: 3px solid #000;
-}
-
-/* Remove cell borders at grid edges so container border shows */
-.cell-wrapper.edge-top .sudoku-cell {
-  border-top-width: 0 !important;
-}
-
-.cell-wrapper.edge-left .sudoku-cell {
-  border-left-width: 0 !important;
-}
-
-.cell-wrapper.edge-right .sudoku-cell {
-  border-right-width: 0 !important;
-}
-
-.cell-wrapper.edge-bottom .sudoku-cell {
-  border-bottom-width: 0 !important;
+/* 12×12 keeps cells wide enough for two-digit values at ≥16 px; when the
+   viewport is narrower than this the container above scrolls (REQ-064/087). */
+.sudoku-grid.size-12 {
+  min-width: 432px;
 }
 
 @media (max-width: 768px) {
@@ -76,21 +69,5 @@
     border-color: #888;
     background-color: #888;
     box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
-  }
-
-  .cell-wrapper.thick-top {
-    border-top-color: #888;
-  }
-
-  .cell-wrapper.thick-left {
-    border-left-color: #888;
-  }
-
-  .cell-wrapper.thick-right {
-    border-right-color: #888;
-  }
-
-  .cell-wrapper.thick-bottom {
-    border-bottom-color: #888;
   }
 }

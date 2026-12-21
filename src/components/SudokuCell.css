@@ -3,33 +3,89 @@
   height: 100%;
   aspect-ratio: 1;
   text-align: center;
-  font-size: clamp(0.8rem, 3vw, 1.5rem);
+  /* ≥16 px effective text so two-digit 10–12 values stay legible (REQ-087). */
+  font-size: clamp(1rem, 3vw, 1.5rem);
   font-weight: 500;
   border: 1px solid #d8d8d8;
   background-color: white;
   color: #333;
-  transition: all 0.2s ease;
+  transition: background-color 0.2s ease;
+  padding: 0;
 }
 
 .sudoku-cell:focus {
-  outline: 2px solid #646cff;
-  outline-offset: -2px;
+  outline: 3px solid #646cff;
+  outline-offset: -3px;
   background-color: #f0f0ff;
 }
 
+/* Fixed clues are distinguished by weight AND background (never colour
+   alone, REQ-086) and are read-only in the DOM. */
 .sudoku-cell.fixed {
   background-color: #e8e8e8;
   color: #000;
   font-weight: 700;
   cursor: not-allowed;
+  border-style: double;
+  border-width: 3px;
 }
 
 .sudoku-cell.highlighted {
   background-color: #fffacd;
 }
 
+.sudoku-cell.selected {
+  outline: 3px solid #646cff;
+  outline-offset: -3px;
+  background-color: #eef0ff;
+}
+
 .sudoku-cell:not(.fixed):hover {
   background-color: #f8f8f8;
+}
+
+/* Pending two-digit prefix (typed "1" waiting for 0/1/2). Italic weight +
+   dashed border keep the state visible without relying on colour. */
+.sudoku-cell.pending-prefix {
+  background-color: #fff7d6;
+  font-style: italic;
+  font-weight: 700;
+}
+
+/* --- Box geometry borders (from getGridConfig, not inline styles) --- */
+
+.sudoku-cell.thick-top {
+  border-top: 3px solid #000;
+}
+
+.sudoku-cell.thick-left {
+  border-left: 3px solid #000;
+}
+
+.sudoku-cell.thick-right {
+  border-right: 3px solid #000;
+}
+
+.sudoku-cell.thick-bottom {
+  border-bottom: 3px solid #000;
+}
+
+/* Edge rules run after the thick rules so the outer border of the grid
+   container shows through (same visual result as the old wrapper markup). */
+.sudoku-cell.edge-top {
+  border-top-width: 0;
+}
+
+.sudoku-cell.edge-left {
+  border-left-width: 0;
+}
+
+.sudoku-cell.edge-right {
+  border-right-width: 0;
+}
+
+.sudoku-cell.edge-bottom {
+  border-bottom-width: 0;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -42,9 +98,11 @@
   .sudoku-cell.fixed {
     background-color: #1a1a1a;
     color: #fff;
+    border-color: #555;
   }
 
-  .sudoku-cell:focus {
+  .sudoku-cell:focus,
+  .sudoku-cell.selected {
     background-color: #3a3a5a;
   }
 
@@ -52,7 +110,27 @@
     background-color: #4a4a2a;
   }
 
+  .sudoku-cell.pending-prefix {
+    background-color: #4a4a2a;
+  }
+
   .sudoku-cell:not(.fixed):hover {
     background-color: #333;
+  }
+
+  .sudoku-cell.thick-top {
+    border-top-color: #888;
+  }
+
+  .sudoku-cell.thick-left {
+    border-left-color: #888;
+  }
+
+  .sudoku-cell.thick-right {
+    border-right-color: #888;
+  }
+
+  .sudoku-cell.thick-bottom {
+    border-bottom-color: #888;
   }
 }

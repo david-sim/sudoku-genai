@@ -1,0 +1,70 @@
+.number-pad {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.5rem;
+  width: 100%;
+  max-width: 560px;
+}
+
+.pad-hint {
+  min-height: 1.4em;
+  margin: 0;
+  font-size: 0.9rem;
+  color: #555;
+  text-align: center;
+}
+
+.pad-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  justify-content: center;
+}
+
+.pad-button {
+  /* REQ-087: primary controls need ≥44×44 px touch targets. */
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0.4rem 0.7rem;
+  font-size: 1.1rem;
+  font-weight: 600;
+  border: 2px solid #ccc;
+  border-radius: 8px;
+  background-color: white;
+  color: #222;
+  cursor: pointer;
+  transition: border-color 0.2s ease, transform 0.1s ease;
+}
+
+.pad-button:hover:not([aria-disabled='true']) {
+  border-color: #646cff;
+  transform: translateY(-1px);
+}
+
+.pad-button:active:not([aria-disabled='true']) {
+  transform: translateY(0);
+}
+
+.pad-button[aria-disabled='true'] {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+/* Clear is distinguished by a dashed border and weight, not colour alone. */
+.pad-clear {
+  border-style: dashed;
+  font-weight: 700;
+}
+
+@media (prefers-color-scheme: dark) {
+  .pad-hint {
+    color: #aaa;
+  }
+
+  .pad-button {
+    background-color: #2a2a2a;
+    color: #fff;
+    border-color: #555;
+  }
+}

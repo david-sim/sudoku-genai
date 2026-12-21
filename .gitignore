@@ -31,3 +31,7 @@ samconfig.toml
 .env
 .env.local
 .env.production
+
+# Python caches (backend test runs)
+__pycache__/
+.pytest_cache/

@@ -33,7 +33,7 @@ export const GameControls: React.FC<GameControlsProps> = ({
       </div>
       
       {isComplete && (
-        <div className="completion-message">
+        <div className="completion-message" role="status">
           🎉 Congratulations! Puzzle solved in {formatTime(elapsedTime)}!
         </div>
       )}
