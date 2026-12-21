@@ -1,0 +1,89 @@
+/* Save & exit control + status badge (REQ-052). Animation-free. */
+
+.save-exit {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  align-items: flex-start;
+}
+
+.save-exit-button {
+  font: inherit;
+  font-weight: 600;
+  padding: 0.5rem 1.1rem;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  cursor: pointer;
+  background: #1f883d;
+  color: #ffffff;
+}
+
+.save-exit-button:hover {
+  background: #1a7f37;
+}
+
+.save-exit-button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.save-exit-status {
+  margin: 0;
+  font-size: 0.85rem;
+  color: #57606a;
+  max-width: 40ch;
+}
+
+.save-exit-status-unsynced,
+.save-exit-status-conflict,
+.save-exit-status-rejected,
+.save-exit-status-reauth {
+  color: #7d4e00;
+}
+
+.save-exit-status-failed {
+  color: #cf222e;
+}
+
+.save-exit-status-synced {
+  color: #1a7f37;
+}
+
+.save-exit-conflict {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.save-exit-conflict-primary,
+.save-exit-conflict-secondary {
+  font: inherit;
+  padding: 0.4rem 0.85rem;
+  border-radius: 8px;
+  cursor: pointer;
+  border: 1px solid transparent;
+}
+
+.save-exit-conflict-primary {
+  background: #1a73e8;
+  color: #ffffff;
+}
+
+.save-exit-conflict-primary:hover {
+  background: #1765cc;
+}
+
+.save-exit-conflict-secondary {
+  background: #ffffff;
+  color: #1f2328;
+  border-color: #d0d7de;
+}
+
+.save-exit-conflict-secondary:hover {
+  background: #f6f8fa;
+}
+
+.save-exit :focus-visible {
+  outline: 3px solid #0969da;
+  outline-offset: 2px;
+}

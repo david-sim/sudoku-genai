@@ -1,0 +1,191 @@
+/* Saved-sessions list (REQ-053). Animation-free (respects reduced-motion by
+   default). Light panel consistent with AccountPanel styling. */
+
+.session-list {
+  margin: 0 0 1.5rem;
+  padding: 1rem 1.25rem;
+  border: 1px solid #d0d7de;
+  border-radius: 10px;
+  background: #ffffff;
+  color: #1f2328;
+  max-width: 480px;
+}
+
+.session-list-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.5rem;
+}
+
+.session-list-title {
+  margin: 0;
+  font-size: 1.05rem;
+}
+
+.session-loading,
+.session-empty {
+  margin: 0.25rem 0;
+  color: #57606a;
+}
+
+.session-error {
+  margin: 0.25rem 0;
+  color: #7d4e00;
+}
+
+.session-notice {
+  min-height: 1rem;
+  margin: 0.25rem 0;
+  color: #57606a;
+}
+
+.session-items {
+  list-style: none;
+  margin: 0.5rem 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.session-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid #d0d7de;
+  border-radius: 8px;
+  background: #f6f8fa;
+}
+
+.session-item-main {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.session-item-title {
+  font-weight: 600;
+}
+
+.session-item-meta {
+  font-size: 0.85rem;
+  color: #57606a;
+}
+
+.session-badge {
+  align-self: flex-start;
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 0.1rem 0.5rem;
+  border-radius: 999px;
+  border: 1px solid transparent;
+}
+
+.session-badge-synced {
+  background: #ddf4e4;
+  color: #1a7f37;
+}
+
+.session-badge-unsynced,
+.session-badge-local {
+  background: #fff8e5;
+  color: #7d4e00;
+}
+
+.session-badge-failed {
+  background: #ffebe9;
+  color: #cf222e;
+}
+
+.session-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+}
+
+.session-resume-button,
+.session-delete-button,
+.session-retry-button,
+.session-secondary-button,
+.session-danger-button {
+  font: inherit;
+  padding: 0.35rem 0.75rem;
+  border-radius: 8px;
+  cursor: pointer;
+  border: 1px solid transparent;
+}
+
+.session-resume-button,
+.session-retry-button {
+  background: #1a73e8;
+  color: #ffffff;
+}
+
+.session-resume-button:hover,
+.session-retry-button:hover {
+  background: #1765cc;
+}
+
+.session-delete-button,
+.session-secondary-button {
+  background: #ffffff;
+  color: #1f2328;
+  border-color: #d0d7de;
+}
+
+.session-delete-button:hover,
+.session-secondary-button:hover {
+  background: #f6f8fa;
+}
+
+.session-danger-button {
+  background: #cf222e;
+  color: #ffffff;
+}
+
+.session-danger-button:hover {
+  background: #a4272f;
+}
+
+.session-resume-button:disabled,
+.session-danger-button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.session-confirm {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+}
+
+.session-confirm:focus-visible,
+.session-list :focus-visible {
+  outline: 3px solid #0969da;
+  outline-offset: 2px;
+}
+
+.session-visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+@media (max-width: 480px) {
+  .session-list {
+    max-width: none;
+  }
+}

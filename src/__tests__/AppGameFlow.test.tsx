@@ -134,6 +134,9 @@ function clickPad(value: number) {
 let alertSpy: ReturnType<typeof vi.fn>
 
 beforeEach(() => {
+  // T-011: the guest draft + unsynced cache live in localStorage; start each
+  // game-flow test from a clean slate so no saved-game state leaks across.
+  window.localStorage.clear()
   // Guarantee an alert spy exists regardless of the jsdom build; any call
   // from the UI fails the tests below (REQ-086: no window.alert).
   alertSpy = vi.fn()
@@ -416,7 +419,9 @@ describe('App check-solution, completion and controls (T-026)', () => {
     await user.click(screen.getByRole('button', { name: 'Check Solution' }))
 
     expect(alertSpy).not.toHaveBeenCalled()
-    expect(screen.getByRole('status')).toHaveTextContent(/Looking good so far/)
+    // T-011: the in-game sync badge also uses role="status", so query the
+    // check-solution feedback by text (it is still a live region).
+    expect(screen.getByText(/Looking good so far/)).toBeInTheDocument()
   })
 
   it('keeps reset, undo and disabled-undo behaviour working', async () => {
