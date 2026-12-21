@@ -11,8 +11,18 @@ import pytest
 
 API_DIR = Path(__file__).resolve().parents[1]          # <repo>/api
 REPO_ROOT = API_DIR.parent
-if str(API_DIR) not in sys.path:                        # import `lib.*`
+if str(API_DIR) not in sys.path:                        # import `lib.*`, `app.*`, `rules.*`
     sys.path.insert(0, str(API_DIR))
+if str(API_DIR / "tests") not in sys.path:              # import `support.*`
+    sys.path.insert(0, str(API_DIR / "tests"))
+
+
+@pytest.fixture()
+def bundle():
+    """Fresh BFF TestClient + fakes for every T-005 test (T-005 owns this)."""
+    from support.app_factory import build_bundle
+
+    return build_bundle()
 
 
 def _key_b64(seed: int) -> str:

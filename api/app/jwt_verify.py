@@ -1,0 +1,222 @@
+"""Supabase access-token (JWT) verification against the project JWKS.
+
+REQ-041/REQ-083: nothing from a token is trusted until signature, issuer,
+audience, expiry, key algorithm and role have been validated **server-side**.
+Implemented directly on ``cryptography`` (already a T-003 dependency) instead of
+adding a JWT library: the approved design forbids new dependencies without a
+material/external gate (AGENTS.md / ARCHITECTURE §6.4).
+
+Fail-closed contract (:class:`TokenVerificationError` carries a machine token
+only — never the token, claims or key material):
+
+* compact JWS with exactly three base64url segments,
+* ``alg`` allowlist: ``RS256`` only (``none``/HMAC/other curves rejected),
+* ``kid`` must resolve to a usable RSA key in the JWKS,
+* ``iss``/``aud``/``role``/``sub`` exact match, ``exp``/``nbf`` honoured,
+* RSA-SHA256 signature must verify over the raw ``header.payload`` bytes.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import time
+from dataclasses import dataclass
+from typing import Any, Iterable, Mapping
+
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import padding
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicNumbers
+from cryptography.exceptions import InvalidSignature
+
+ALLOWED_ALGORITHMS = frozenset({"RS256"})
+UUID_RE_CHARS = set("0123456789abcdefABCDEF-")
+
+
+class TokenVerificationError(Exception):
+    """Rejected token. ``reason`` is a machine token; never echoes input."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class VerifiedClaims:
+    subject: str
+    role: str
+    expires_at: int
+    issued_at: int | None
+    email: str | None
+    claims: Mapping[str, Any]
+
+
+def _b64url_decode(segment: str) -> bytes:
+    padding = "=" * (-len(segment) % 4)
+    return base64.urlsafe_b64decode(segment + padding)
+
+
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def decode_unverified(token: str) -> tuple[dict, dict]:
+    """Split + decode header/claims *without* trusting them (structure only)."""
+    if not isinstance(token, str) or not token:
+        raise TokenVerificationError("empty_token")
+    parts = token.split(".")
+    if len(parts) != 3 or not all(parts):
+        raise TokenVerificationError("malformed_token")
+    try:
+        header = json.loads(_b64url_decode(parts[0]))
+        claims = json.loads(_b64url_decode(parts[1]))
+    except Exception:
+        raise TokenVerificationError("malformed_encoding") from None
+    if not isinstance(header, dict) or not isinstance(claims, dict):
+        raise TokenVerificationError("malformed_claims")
+    return header, claims
+
+
+def _rsa_public_key(jwk: Mapping[str, Any]):
+    if jwk.get("kty") != "RSA":
+        raise TokenVerificationError("unsupported_key_type")
+    modulus, exponent = jwk.get("n"), jwk.get("e")
+    if not isinstance(modulus, str) or not isinstance(exponent, str):
+        raise TokenVerificationError("incomplete_jwk")
+    try:
+        numbers = RSAPublicNumbers(
+            int.from_bytes(_b64url_decode(exponent), "big"),
+            int.from_bytes(_b64url_decode(modulus), "big"),
+        )
+        return numbers.public_key()
+    except TokenVerificationError:
+        raise
+    except Exception:
+        raise TokenVerificationError("invalid_jwk") from None
+
+
+def _select_key(jwks: Iterable[Mapping[str, Any]], kid: str | None) -> Mapping[str, Any]:
+    keys = [k for k in (jwks or []) if isinstance(k, Mapping)]
+    if not keys:
+        raise TokenVerificationError("no_jwk_available")
+    if kid:
+        for key in keys:
+            if key.get("kid") == kid and key.get("use", "sig") == "sig":
+                return key
+        raise TokenVerificationError("unknown_kid")
+    if len(keys) == 1:
+        return keys[0]
+    raise TokenVerificationError("kid_required")
+
+
+def verify_access_token(
+    token: str,
+    *,
+    jwks: Iterable[Mapping[str, Any]],
+    issuer: str,
+    audience: str,
+    now: int | None = None,
+    required_role: str = "authenticated",
+    leeway_seconds: int = 0,
+) -> VerifiedClaims:
+    """Verify a Supabase access token; return its claims or raise fail-closed."""
+    header, claims = decode_unverified(token)
+    if header.get("alg") not in ALLOWED_ALGORITHMS:
+        raise TokenVerificationError("unsupported_alg")
+    key = _select_key(jwks, header.get("kid") if isinstance(header.get("kid"), str) else None)
+
+    try:
+        signing_input, signature = token.encode("ascii").rsplit(b".", 1)
+        _rsa_public_key(key).verify(
+            _b64url_decode(signature.decode("ascii")), signing_input, _RS256_PKCS1v15(), hashes.SHA256()
+        )
+    except InvalidSignature:
+        raise TokenVerificationError("signature_failed") from None
+    except (ValueError, TypeError):
+        raise TokenVerificationError("malformed_signature") from None
+    except TokenVerificationError:
+        raise
+
+    moment = int(now if now is not None else time.time())
+    iss = claims.get("iss")
+    if iss != issuer:
+        raise TokenVerificationError("issuer_mismatch")
+    aud = claims.get("aud")
+    if isinstance(aud, str):
+        aud_ok = aud == audience
+    elif isinstance(aud, list):
+        aud_ok = audience in aud
+    else:
+        aud_ok = False
+    if not aud_ok:
+        raise TokenVerificationError("audience_mismatch")
+
+    role = claims.get("role")
+    if role != required_role:
+        raise TokenVerificationError("role_mismatch")
+
+    sub = claims.get("sub")
+    if (
+        not isinstance(sub, str)
+        or len(sub) != 36
+        or not set(sub) <= UUID_RE_CHARS
+        or sub.count("-") != 4
+    ):
+        raise TokenVerificationError("invalid_subject")
+
+    exp = claims.get("exp")
+    if not isinstance(exp, (int, float)) or moment >= int(exp) + leeway_seconds:
+        raise TokenVerificationError("expired")
+    nbf = claims.get("nbf")
+    if isinstance(nbf, (int, float)) and moment < int(nbf) - leeway_seconds:
+        raise TokenVerificationError("not_yet_valid")
+    iat = claims.get("iat")
+
+    email = claims.get("email")
+    return VerifiedClaims(
+        subject=sub,
+        role=str(role),
+        expires_at=int(exp),
+        issued_at=int(iat) if isinstance(iat, (int, float)) else None,
+        email=email if isinstance(email, str) else None,
+        claims=claims,
+    )
+
+
+def _RS256_PKCS1v15():
+    return padding.PKCS1v15()
+
+
+def encode_rs256_for_tests(
+    claims: Mapping[str, Any], *, private_key, kid: str
+) -> str:  # pragma: no cover - test helper, kept out of coverage
+    """Sign a token with ``private_key`` (used by the offline test key ring)."""
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding
+
+    header = {"alg": "RS256", "typ": "JWT", "kid": kid}
+    body = {
+        "header": _b64url_encode(
+            json.dumps(header, separators=(",", ":")).encode("ascii")
+        ),
+        "claims": _b64url_encode(
+            json.dumps(dict(claims), separators=(",", ":"), default=str).encode("ascii")
+        ),
+    }
+    signing_input = f"{body['header']}.{body['claims']}".encode("ascii")
+    signature = private_key.sign(signing_input, padding.PKCS1v15(), hashes.SHA256())
+    return f"{body['header']}.{body['claims']}.{_b64url_encode(signature)}"
+
+
+def jwk_from_public_key(public_key, *, kid: str) -> dict:
+    """Build the JWK dict for a generated RSA key (test key ring / docs)."""
+    numbers = public_key.public_numbers()
+    byte_len = (numbers.n.bit_length() + 7) // 8
+    return {
+        "kty": "RSA",
+        "kid": kid,
+        "use": "sig",
+        "alg": "RS256",
+        "n": _b64url_encode(numbers.n.to_bytes(byte_len, "big")),
+        "e": _b64url_encode(numbers.e.to_bytes((numbers.e.bit_length() + 7) // 8, "big")),
+    }
