@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { GameSetup, ANTI_KNIGHT_RULE, CLASSIC_RULE } from './components/GameSetup';
+import { AccountPanel } from './components/AccountPanel';
 import { SudokuGrid } from './components/SudokuGrid';
 import { GameControls } from './components/GameControls';
 import { isGridValid } from './sudokuSolver';
@@ -252,14 +253,22 @@ function App({ workerFactory, createRequestId }: AppProps) {
     const displayError =
       status === 'error' && dismissedAttempt !== attempt ? error : null;
 
+    // T-009: the `.app` root + AccountPanel are returned from BOTH branches
+    // in the same element position so React keeps a SINGLE AccountPanel
+    // instance across the setup↔game switch (no remount, no duplicate
+    // session bootstrap on load). The account area drives its own BFF
+    // state and never touches game state/props.
     return (
-      <GameSetup
-        onStartGame={startNewGame}
-        generationStatus={displayStatus}
-        generationError={displayError}
-        onCancelGeneration={handleCancelGeneration}
-        onRetryGeneration={handleRetryGeneration}
-      />
+      <div className="app">
+        <AccountPanel />
+        <GameSetup
+          onStartGame={startNewGame}
+          generationStatus={displayStatus}
+          generationError={displayError}
+          onCancelGeneration={handleCancelGeneration}
+          onRetryGeneration={handleRetryGeneration}
+        />
+      </div>
     );
   }
 
@@ -269,6 +278,7 @@ function App({ workerFactory, createRequestId }: AppProps) {
 
   return (
     <div className="app">
+      <AccountPanel />
       <header className="app-header">
         <h1>Sudoku GenAI</h1>
         <div className="game-info">

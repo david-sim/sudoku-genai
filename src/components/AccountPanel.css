@@ -1,0 +1,165 @@
+/* Account panel + delete-confirmation dialog (REQ-043). Deliberately
+   animation-free so prefers-reduced-motion needs no special case. */
+
+.account-panel {
+  margin: 0 0 1.5rem;
+  padding: 1rem 1.25rem;
+  border: 1px solid #d0d7de;
+  border-radius: 10px;
+  background: #ffffff;
+  color: #1f2328;
+  max-width: 480px;
+}
+
+.account-panel-title {
+  margin: 0 0 0.5rem;
+  font-size: 1.05rem;
+}
+
+.account-loading {
+  margin: 0.25rem 0;
+  color: #57606a;
+}
+
+.account-guest > p,
+.account-alert > p {
+  margin: 0 0 0.5rem;
+}
+
+.account-notice {
+  margin-top: 0.75rem;
+  padding: 0.5rem 0.75rem;
+  border-radius: 8px;
+  background: #ddf4e4;
+  color: #1a7f37;
+}
+
+.account-alert {
+  margin-top: 0.75rem;
+  padding: 0.5rem 0.75rem;
+  border-radius: 8px;
+  background: #fff8e5;
+  color: #7d4e00;
+}
+
+.account-identity {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0.15rem 0.75rem;
+  margin: 0 0 0.75rem;
+}
+
+.account-identity dt {
+  font-weight: 600;
+  color: #57606a;
+}
+
+.account-identity dd {
+  margin: 0;
+  word-break: break-word;
+}
+
+.account-actions {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.account-primary-button,
+.account-secondary-button,
+.account-danger-button {
+  font: inherit;
+  padding: 0.45rem 0.9rem;
+  border-radius: 8px;
+  cursor: pointer;
+  border: 1px solid transparent;
+}
+
+.account-primary-button {
+  background: #1a73e8;
+  color: #ffffff;
+}
+
+.account-primary-button:hover {
+  background: #1765cc;
+}
+
+.account-secondary-button {
+  background: #ffffff;
+  color: #1f2328;
+  border-color: #d0d7de;
+}
+
+.account-secondary-button:hover {
+  background: #f6f8fa;
+}
+
+.account-danger-button {
+  background: #cf222e;
+  color: #ffffff;
+}
+
+.account-danger-button:hover {
+  background: #a4272f;
+}
+
+.account-primary-button:disabled,
+.account-secondary-button:disabled,
+.account-danger-button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+/* Visible keyboard focus (WCAG 2.1 AA). */
+.account-panel :focus-visible {
+  outline: 3px solid #0969da;
+  outline-offset: 2px;
+}
+
+.account-dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(31, 35, 40, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  z-index: 100;
+}
+
+.account-dialog {
+  background: #ffffff;
+  border-radius: 12px;
+  padding: 1.25rem;
+  max-width: 420px;
+  width: 100%;
+  box-shadow: 0 12px 32px rgba(31, 35, 40, 0.28);
+}
+
+.account-dialog:focus {
+  outline: 3px solid #0969da;
+  outline-offset: -3px;
+}
+
+.account-dialog h3 {
+  margin: 0 0 0.5rem;
+  font-size: 1.1rem;
+}
+
+.account-dialog p {
+  margin: 0 0 0.75rem;
+  line-height: 1.45;
+}
+
+.account-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 480px) {
+  .account-panel {
+    max-width: none;
+  }
+}

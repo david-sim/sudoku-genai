@@ -142,10 +142,25 @@ beforeEach(() => {
     writable: true,
     configurable: true,
   })
+  // T-009: App now hosts AccountPanel, which bootstraps the BFF session on
+  // load. Serve a deterministic signed-out bootstrap so the account area
+  // renders its neutral guest view — no live-region (role=alert/status) or
+  // network side effects that could collide with the generation assertions
+  // below. This mocks only the auth endpoint; the game flow is untouched.
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => ({
+      status: 200,
+      ok: true,
+      headers: { get: () => null },
+      json: async () => ({ authenticated: false, user: null, csrfToken: null }),
+    }))
+  )
 })
 
 afterEach(() => {
   cleanup()
+  vi.unstubAllGlobals()
 })
 
 describe('App worker-backed generation flow (T-026)', () => {
