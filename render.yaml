@@ -150,7 +150,11 @@ services:
       # /api/* responses: `Cache-Control: no-store` + `Pragma: no-cache` are set
       # by the BFF itself (do not add static header rules here — they would
       # apply to the rewritten origin only after verification; the BFF value is
-      # authoritative; §16.10.3.3).
+      # authoritative; §16.10.3.3). The BFF middleware additionally mirrors the
+      # full CSP/nosniff/Referrer/Permissions/COOP/CORP policy above on every
+      # /api/* response (api/app/security.py — CSP_POLICY; HSTS gated to
+      # production); byte-parity with this blueprint CSP is test-enforced
+      # (api/tests/test_security_headers.py, T-017).
 
 # No Render Postgres: the authoritative datastore is Supabase Postgres (Option C).
 databases: []

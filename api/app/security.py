@@ -1,4 +1,5 @@
-"""S1 cookie handling, CSRF/Origin gate, trusted client-IP hashing (§5.1/§5.3).
+"""S1 cookie handling, CSRF/Origin gate, response security-header policy
+(§6.5/REQ-021), trusted client-IP hashing (§5.1/§5.3).
 
 Approved session model S1 (§4.2/§5, ADR-2/ADR-8): the browser holds **only** an
 opaque ``__Host-session`` cookie — ``HttpOnly; Secure; SameSite=Lax; Path=/``
@@ -86,6 +87,55 @@ def read_cookie(request: Request, name: str) -> str | None:
     if not value or not is_wellformed_opaque(value):
         return None
     return value
+
+
+# --- response security-header policy (§6.5, REQ-021/REQ-083) ------------------
+
+# Single source of truth for the BFF middleware (app.main) and the blueprint
+# parity test. Byte-identical to the approved string in docs/ARCHITECTURE.md
+# §6.5 and the render.yaml static-service rule (test_security_headers asserts
+# both). `worker-src`/`child-src` are intentionally absent: same-origin module
+# workers fall back to `script-src 'self'`, which is exactly how Vite emits the
+# production puzzle-generation worker chunk (`new Worker(new URL(...))`).
+CSP_POLICY = (
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' "
+    "data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; "
+    "form-action 'self'; base-uri 'self'; object-src 'none'; "
+    "upgrade-insecure-requests"
+)
+
+# Baseline headers on **every** BFF response (success, redirect, error). The BFF
+# only ever serves /api/* JSON/redirects — SPA/HTML documents come from the
+# static origin with the §6.5 policy via render.yaml. ``Referrer-Policy`` here
+# is ``no-referrer``, strictly stronger than the §6.5 document baseline
+# (``strict-origin-when-cross-origin``); the stricter value is pinned by the
+# existing error-envelope contract (tests/test_error_envelope.py) and never
+# weakens the approved posture.
+API_SECURITY_HEADERS: dict[str, str] = {
+    "Content-Security-Policy": CSP_POLICY,
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+    "Cross-Origin-Opener-Policy": "same-origin",
+    "Cross-Origin-Resource-Policy": "same-origin",
+    "Cache-Control": "no-store",
+    "Pragma": "no-cache",
+}
+
+# HSTS max-age (seconds) — §6.5: prod HTTPS only. In production the config
+# loader fail-closes on non-https APP_ORIGIN/SUPABASE_URL, so
+# ``environment == "production"`` is the HTTPS guarantee; emitting HSTS on
+# plain-HTTP dev/test responses would be ignored by clients anyway.
+HSTS_VALUE = "max-age=31536000"   # no includeSubDomains yet (§6.5 subdomain audit open)
+
+
+def api_security_headers(environment: str) -> dict[str, str]:
+    """Full header map for one response given the configured environment."""
+    headers = dict(API_SECURITY_HEADERS)
+    if environment == "production":
+        headers["Strict-Transport-Security"] = HSTS_VALUE
+    return headers
 
 
 # --- CSRF / Origin gate (§5.3, §16.10.3.3) ------------------------------------

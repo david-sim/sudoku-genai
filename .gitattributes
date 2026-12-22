@@ -1,0 +1,14 @@
+# =============================================================================
+# Byte-stability policy (T-017, REQ-021 verification hygiene)
+#
+# Golden puzzle fixtures are SHA-256-pinned by api/tests/test_rules_parity.py,
+# which also requires the vendored copy to stay byte-identical to the canonical
+# shared/variants/ copy. This machine (and CI Windows runners) may set
+# core.autocrlf=true system-wide; Git path attributes take precedence over
+# core.autocrlf, so pin these trees to LF on checkout and normalize CRLF->LF
+# on check-in. The canonical blobs in HEAD are already LF — this file only
+# prevents fresh Windows checkouts from re-materializing them as CRLF.
+# Scoped deliberately: no repo-wide normalization here.
+# =============================================================================
+shared/variants/*.json   text eol=lf
+api/tests/fixtures/*.json text eol=lf
