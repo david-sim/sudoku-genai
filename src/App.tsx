@@ -6,6 +6,7 @@ import { GameControls } from './components/GameControls';
 import { SessionList } from './components/SessionList';
 import { SaveExitButton } from './components/SaveExitButton';
 import { GuestDraftMigrationGate } from './components/GuestDraftMigration';
+import { ProgressView } from './components/ProgressView';
 import { isGridValid } from './sudokuSolver';
 import { GameState, GridSize, Difficulty, Cell, Variant, Move, SessionState } from './types';
 import { usePuzzleGeneration } from './hooks/usePuzzleGeneration';
@@ -552,6 +553,20 @@ function App({ workerFactory, createRequestId, autosaveDebounceMs }: AppProps) {
     leaveGame({ flush: true, clearDraft: false });
   }, [leaveGame]);
 
+  // --- Progress view refresh (T-015/REQ-054) ------------------------------
+  // Bump exactly on the in-progress → complete transition. Timer ticks
+  // rebuild `gameState` every second and moves change it constantly, so only
+  // the completion FLAG flips drive a refetch (REQ-090 rate safety). The
+  // server owns the progress numbers; the view simply re-reads the API.
+  const [progressEpoch, setProgressEpoch] = useState(0);
+  const completedEpochRef = useRef(false);
+  useEffect(() => {
+    const complete = gameState !== null && gameState.isComplete;
+    if (complete === completedEpochRef.current) return;
+    completedEpochRef.current = complete;
+    if (complete) setProgressEpoch((n) => n + 1);
+  }, [gameState]);
+
   if (gameState === null) {
     const displayStatus =
       (status === 'error' || status === 'cancelled') && dismissedAttempt === attempt
@@ -571,6 +586,10 @@ function App({ workerFactory, createRequestId, autosaveDebounceMs }: AppProps) {
         {/* Same element index in both branches → one persistent gate instance
             (survives setup↔game switches, like AccountPanel above). */}
         <GuestDraftMigrationGate onImported={handleMigrationImported} />
+        {/* T-015: signed-in progress dashboard (REQ-054/086). Same element
+            index in both branches keeps ONE instance across setup↔game, and
+            it renders nothing (zero network) while signed out. */}
+        <ProgressView refreshToken={progressEpoch} />
         <GameSetup
           onStartGame={startNewGame}
           generationStatus={displayStatus}
@@ -604,6 +623,9 @@ function App({ workerFactory, createRequestId, autosaveDebounceMs }: AppProps) {
       <AccountPanel />
       {/* See setup branch: identical index keeps the gate instance alive. */}
       <GuestDraftMigrationGate onImported={handleMigrationImported} />
+      {/* T-015: same instance/index as the setup branch — navigating into a
+          game never remounts or refetches the progress data. */}
+      <ProgressView refreshToken={progressEpoch} />
       <header className="app-header">
         <h1>Sudoku GenAI</h1>
         <div className="game-info">

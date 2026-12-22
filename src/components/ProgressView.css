@@ -1,0 +1,241 @@
+/* Signed-in progress dashboard (T-015; REQ-054/086). Text carries all
+   meaning — status copy, borders and icons never rely on colour alone. */
+
+.progress-view {
+  width: min(960px, calc(100% - 2rem));
+  margin: 1.25rem auto 0;
+  padding: 1.25rem 1.5rem;
+  box-sizing: border-box;
+  background-color: #ffffff;
+  border: 1px solid #d5d8ff;
+  border-radius: 12px;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
+}
+
+.progress-title {
+  margin: 0 0 0.75rem;
+  font-size: 1.35rem;
+  font-weight: 800;
+  color: #1f2348;
+}
+
+.progress-loading,
+.progress-empty,
+.progress-note,
+.progress-updated,
+.progress-muted {
+  margin: 0.5rem 0;
+  font-size: 0.95rem;
+  color: #444;
+}
+
+.progress-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 0.75rem;
+  margin: 1rem 0 0.25rem;
+}
+
+.progress-metric {
+  padding: 0.6rem 0.8rem;
+  background-color: rgba(100, 108, 255, 0.07);
+  border: 1px solid rgba(100, 108, 255, 0.25);
+  border-radius: 8px;
+}
+
+.progress-metric dt {
+  font-size: 0.8rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: #444;
+}
+
+.progress-metric dd {
+  margin: 0.15rem 0 0;
+  font-size: 1.4rem;
+  font-weight: 800;
+  color: #1f2348;
+}
+
+.progress-section-title {
+  margin: 1.25rem 0 0.5rem;
+  font-size: 1.05rem;
+  font-weight: 700;
+  color: #1f2348;
+}
+
+.progress-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.95rem;
+}
+
+.progress-table caption {
+  caption-side: top;
+  text-align: left;
+  font-size: 0.85rem;
+  color: #444;
+  padding-bottom: 0.35rem;
+}
+
+.progress-table th,
+.progress-table td {
+  padding: 0.4rem 0.6rem;
+  border-bottom: 1px solid #e3e5f5;
+  text-align: left;
+}
+
+.progress-table thead th {
+  border-bottom: 2px solid #b9bdf0;
+  font-weight: 700;
+}
+
+.progress-table tbody th {
+  font-weight: 600;
+}
+
+.progress-variant {
+  margin: 0.75rem 0;
+  padding-left: 0.9rem;
+  border-left: 3px solid rgba(100, 108, 255, 0.5);
+}
+
+.progress-variant-title {
+  margin: 0 0 0.25rem;
+  font-size: 1rem;
+  font-weight: 700;
+  color: #1f2348;
+}
+
+.progress-variant-counts {
+  margin: 0.25rem 0 0.5rem;
+  padding-left: 1.2rem;
+}
+
+.progress-notice {
+  margin: 0.75rem 0;
+  padding: 0.8rem 1rem;
+  border-radius: 8px;
+  font-size: 0.95rem;
+}
+
+.progress-notice p {
+  margin: 0 0 0.5rem;
+}
+
+.progress-notice-hint {
+  color: #444;
+}
+
+/* Error/offline/re-auth all keep an explicit text copy plus the retry
+   control; the border tone is decorative only (never the sole signal). */
+.progress-notice-generic,
+.progress-notice-offline,
+.progress-notice-reauth {
+  border: 1px solid #b3261e;
+  background-color: rgba(179, 38, 30, 0.06);
+  color: #7a1712;
+}
+
+.progress-retry {
+  padding: 0.4rem 1rem;
+  font-weight: 600;
+  color: #ffffff;
+  background-color: #4a4fd0;
+  border: 1px solid #3a3fa8;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.progress-retry:hover {
+  background-color: #3a3fa8;
+}
+
+.progress-retry:focus-visible {
+  outline: 3px solid #1f2348;
+  outline-offset: 2px;
+}
+
+.progress-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+@media (max-width: 768px) {
+  .progress-view {
+    padding: 1rem;
+  }
+
+  .progress-metrics {
+    grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  }
+}
+
+@media (prefers-color-scheme: dark) {
+  .progress-view {
+    background-color: #1b1d2a;
+    border-color: #3a3f66;
+  }
+
+  .progress-title,
+  .progress-section-title,
+  .progress-variant-title,
+  .progress-metric dd {
+    color: #e8e9f5;
+  }
+
+  .progress-loading,
+  .progress-empty,
+  .progress-note,
+  .progress-updated,
+  .progress-muted,
+  .progress-metric dt,
+  .progress-table caption,
+  .progress-notice-hint {
+    color: #c0c3d5;
+  }
+
+  .progress-metric {
+    background-color: rgba(139, 149, 255, 0.12);
+    border-color: rgba(139, 149, 255, 0.35);
+  }
+
+  .progress-table th,
+  .progress-table td {
+    border-bottom-color: #33374f;
+    color: #e8e9f5;
+  }
+
+  .progress-table thead th {
+    border-bottom-color: #5a608f;
+  }
+
+  .progress-notice-generic,
+  .progress-notice-offline,
+  .progress-notice-reauth {
+    border-color: #ffb4ab;
+    background-color: rgba(179, 38, 30, 0.2);
+    color: #ffb4ab;
+  }
+
+  .progress-retry {
+    background-color: #5a60c0;
+    border-color: #7a80d8;
+  }
+
+  .progress-retry:hover {
+    background-color: #6a70cc;
+  }
+
+  .progress-retry:focus-visible {
+    outline-color: #e8e9f5;
+  }
+}
