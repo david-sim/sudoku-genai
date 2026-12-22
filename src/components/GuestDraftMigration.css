@@ -1,0 +1,110 @@
+/* Guest-draft migration offer (REQ-046). Light panel consistent with
+   SessionList/AccountPanel; animation-free (reduced-motion safe by
+   default); visible focus outlines and AA-contrast text colours. */
+
+.guest-migration {
+  margin: 0 0 1.5rem;
+  padding: 1rem 1.25rem;
+  border: 1px solid #0969da;
+  border-radius: 10px;
+  background: #ffffff;
+  color: #1f2328;
+  max-width: 480px;
+}
+
+.guest-migration:focus-within {
+  border-color: #0969da;
+}
+
+.guest-migration-heading {
+  margin: 0 0 0.35rem;
+  font-size: 1.05rem;
+}
+
+.guest-migration-heading:focus-visible {
+  outline: 3px solid #0969da;
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.guest-migration-summary {
+  margin: 0 0 0.5rem;
+  font-weight: 600;
+}
+
+.guest-migration-detail {
+  margin: 0 0 0.75rem;
+  color: #57606a;
+}
+
+.guest-migration-alert {
+  margin: 0 0 0.75rem;
+  color: #953800;
+  font-weight: 600;
+}
+
+.guest-migration-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.guest-migration-primary,
+.guest-migration-secondary {
+  font: inherit;
+  padding: 0.35rem 0.75rem;
+  border-radius: 8px;
+  cursor: pointer;
+  border: 1px solid transparent;
+}
+
+.guest-migration-primary {
+  background: #1a73e8;
+  color: #ffffff;
+}
+
+.guest-migration-primary:hover {
+  background: #1765cc;
+}
+
+.guest-migration-secondary {
+  background: #ffffff;
+  color: #1f2328;
+  border-color: #d0d7de;
+}
+
+.guest-migration-secondary:hover {
+  background: #f6f8fa;
+}
+
+.guest-migration-primary:disabled,
+.guest-migration-secondary:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.guest-migration-primary:focus-visible,
+.guest-migration-secondary:focus-visible {
+  outline: 3px solid #0969da;
+  outline-offset: 2px;
+}
+
+/* Screen-reader-only polite announcements (offer arrival / phase results). */
+.guest-migration-live {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+@media (max-width: 480px) {
+  .guest-migration {
+    max-width: none;
+  }
+}

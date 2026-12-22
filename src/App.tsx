@@ -5,6 +5,7 @@ import { SudokuGrid } from './components/SudokuGrid';
 import { GameControls } from './components/GameControls';
 import { SessionList } from './components/SessionList';
 import { SaveExitButton } from './components/SaveExitButton';
+import { GuestDraftMigrationGate } from './components/GuestDraftMigration';
 import { isGridValid } from './sudokuSolver';
 import { GameState, GridSize, Difficulty, Cell, Variant, Move, SessionState } from './types';
 import { usePuzzleGeneration } from './hooks/usePuzzleGeneration';
@@ -111,11 +112,14 @@ function SetupSessions(props: {
   sync: SessionSync;
   onAdopt: (session: SessionState, version: number | null) => void;
   onNotice: (message: string | null) => void;
+  /** Bumped by the App after a guest-draft import so the list refreshes. */
+  refreshToken?: number;
 }) {
-  const { sync, onAdopt, onNotice } = props;
+  const { sync, onAdopt, onNotice, refreshToken } = props;
   const { authPresent } = useAuthPresence();
   const sessions = useSessions({ sync, isSignedIn: isSignedInNow });
   const reloadedRef = useRef(false);
+  const lastRefreshRef = useRef(0);
 
   useEffect(() => {
     if (authPresent && !reloadedRef.current) {
@@ -123,6 +127,17 @@ function SetupSessions(props: {
       void sessions.reload();
     }
   }, [authPresent, sessions]);
+
+  useEffect(() => {
+    if (
+      refreshToken !== undefined &&
+      refreshToken > 0 &&
+      lastRefreshRef.current !== refreshToken
+    ) {
+      lastRefreshRef.current = refreshToken;
+      void sessions.reload();
+    }
+  }, [refreshToken, sessions]);
 
   if (!authPresent && sessions.items.length === 0) return null;
 
@@ -179,6 +194,12 @@ function App({ workerFactory, createRequestId, autosaveDebounceMs }: AppProps) {
   const [feedback, setFeedback] = useState<Feedback | null>(null);
   const [dismissedAttempt, setDismissedAttempt] = useState<number | null>(null);
   const [setupNotice, setSetupNotice] = useState<string | null>(null);
+  // Bumped once per successful guest-draft import (T-013) so the saved-games
+  // list re-reads the server after the imported session is created.
+  const [migrationEpoch, setMigrationEpoch] = useState(0);
+  const handleMigrationImported = useCallback(() => {
+    setMigrationEpoch((n) => n + 1);
+  }, []);
   const processedRequestRef = useRef<string | null>(null);
 
   // --- Persistence wiring (T-011) --------------------------------------
@@ -547,6 +568,9 @@ function App({ workerFactory, createRequestId, autosaveDebounceMs }: AppProps) {
     return (
       <div className="app">
         <AccountPanel />
+        {/* Same element index in both branches → one persistent gate instance
+            (survives setup↔game switches, like AccountPanel above). */}
+        <GuestDraftMigrationGate onImported={handleMigrationImported} />
         <GameSetup
           onStartGame={startNewGame}
           generationStatus={displayStatus}
@@ -564,6 +588,7 @@ function App({ workerFactory, createRequestId, autosaveDebounceMs }: AppProps) {
             sync={engine}
             onAdopt={adoptSession}
             onNotice={setSetupNotice}
+            refreshToken={migrationEpoch}
           />
         ) : null}
       </div>
@@ -577,6 +602,8 @@ function App({ workerFactory, createRequestId, autosaveDebounceMs }: AppProps) {
   return (
     <div className="app">
       <AccountPanel />
+      {/* See setup branch: identical index keeps the gate instance alive. */}
+      <GuestDraftMigrationGate onImported={handleMigrationImported} />
       <header className="app-header">
         <h1>Sudoku GenAI</h1>
         <div className="game-info">
