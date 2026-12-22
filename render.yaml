@@ -36,7 +36,11 @@ services:
                                       # an upgraded plan + the FT risk-acceptance
                                       # record; no 99.9%/backup claims.
     rootDir: api                      # app code lives in api/ (app/ arrives with T-028)
-    buildCommand: pip install -r requirements.txt
+    # SA-06 (T-025): production installs ONLY the runtime dependency set from the
+    # hash-pinned lockfile (api/requirements.lock, pip-compile --generate-hashes).
+    # Test tooling lives in requirements-test.txt/.lock and is never installed
+    # here; --require-hashes makes every artifact integrity-checked + reproducible.
+    buildCommand: python -m pip install --require-hashes -r requirements.lock
     # NOTE: `app.main` is implemented by T-028; until then this service is
     # deployable but intentionally not started in production.
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port ${PORT}

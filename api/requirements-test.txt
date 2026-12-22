@@ -1,0 +1,20 @@
+# sudoku-genai BFF — TEST/dev dependencies (SECURITY_AUDIT SA-06 split).
+#
+# Consumes the runtime set and adds ONLY the tooling api/tests needs (pytest,
+# PyYAML for fixture loading, httpx/FastAPI TestClient — the latter two are
+# runtime pins already). Render must NOT install this file (see render.yaml);
+# it exists for CI and local development:
+#   pip install --require-hashes -r requirements-test.lock
+# Regenerate the lock with: pip-compile --generate-hashes \
+#   -o requirements-test.lock requirements-test.txt
+
+-r requirements.txt
+
+# SA-06: moved out of the production requirement. GHSA-6w46-j5rx-g56g
+# (Moderate tmpdir handling, CVE-2025-71176) is fixed in pytest >=9.0.3, so
+# this line is bumped past the advisory instead of baselining it.
+pytest==9.2.0
+
+# Direct test dep (test_sql_contracts parses migrations). Unchanged rationale:
+# newest patch line, audit-clean.
+pyyaml==6.0.5
