@@ -1,119 +1,121 @@
-name: Deploy Sudoku GenAI to AWS
+# CI — sudoku-genai (strict, fail-closed). Task T-032; requirements REQ-021,
+# REQ-025, REQ-080, REQ-083, REQ-092.
+#
+# This file intentionally keeps its historical name but no longer deploys
+# anything. It replaces the former AWS S3/CloudFront/CDK pipeline and the
+# rejected T-022 draft (commit 5bff869, baseline-allowlist). Per
+# docs/SECURITY_AUDIT.md SA-01…SA-05 the advisory allowlist was NOT carried
+# over: it could mask severity/package changes, and a parser over npm audit
+# output could false-pass on malformed or empty results. There is no
+# allowlist and no audit-output parsing here — every security gate must pass
+# on its own exit code (fail-closed).
+#
+# Security posture:
+#   * Least privilege: workflow and every job are limited to contents:read.
+#   * No secrets are referenced anywhere. PR builds run only on the fork-safe
+#     `pull_request` event (fork jobs never receive repository secrets); no
+#     fork-trusted workflow trigger event is used.
+#   * All third-party actions are pinned to immutable full commit SHAs with
+#     readable upstream version comments (resolved via the GitHub tag API).
+#   * Weekly scheduled run re-scans npm/PyPI advisories even without code
+#     changes, so a newly published vulnerable advisory fails CI.
+#
+# Deployment is deliberately out of scope (SA-01, gate A-7). A future
+# deployment must be a separate workflow behind a protected GitHub
+# environment with manual approval and a fresh release-gate approval; it
+# requires repository environment/secret settings that are NOT touched by
+# this file.
+
+name: CI
 
 on:
   push:
     branches:
       - main
-      - production
   pull_request:
     branches:
       - main
+  schedule:
+    # Weekly advisory rescan: Mondays 06:00 UTC.
+    - cron: '0 6 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   NODE_VERSION: '20.x'
+  PYTHON_VERSION: '3.12'
 
 jobs:
-  test:
-    name: Test
+  frontend:
+    name: Frontend — audit / test / type-check / lint / build
     runs-on: ubuntu-latest
-    
+    timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: ${{ env.NODE_VERSION }}
-          cache: 'npm'
+          cache: npm
 
-      - name: Install dependencies
+      - name: Install dependencies from lockfile
         run: npm ci
 
-      - name: Run linter
+      - name: npm audit (strict high/critical, no allowlist, fail-closed)
+        # No parser and no output inspection: npm itself exits non-zero when
+        # high/critical advisories exist OR when registry data cannot be
+        # fetched/parsed, so a malformed or empty result cannot pass.
+        run: npm audit --audit-level=high
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Type check
+        run: npm run type-check
+
+      - name: Lint
         run: npm run lint
 
-      - name: Build application
+      - name: Production build
         run: npm run build
 
-  deploy:
-    name: Deploy to AWS
+  api:
+    name: API — pip-audit / pytest (hash-pinned locks)
     runs-on: ubuntu-latest
-    needs: test
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/production'
-    
+    timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: 'npm'
+          python-version: ${{ env.PYTHON_VERSION }}
 
-      - name: Install dependencies
-        run: npm ci
+      - name: Install API test dependencies (hash-verified)
+        run: python -m pip install --require-hashes -r api/requirements-test.lock
 
-      - name: Build application
-        run: npm run build
+      - name: Install audit tooling pip-audit==2.10.1 (hash-verified)
+        run: python -m pip install --require-hashes -r api/requirements-audit.lock
 
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: us-east-1
+      - name: pip-audit runtime lock (fail-closed, strict, no ignores)
+        # --strict: a vulnerability that cannot be matched because the
+        # resolver skipped it also fails the job.
+        run: pip-audit -r api/requirements.lock --require-hashes --strict
 
-      - name: Deploy to S3
-        run: |
-          aws s3 sync dist/ s3://${{ secrets.S3_BUCKET_NAME }} --delete --cache-control max-age=31536000,public
+      - name: pip-audit test lock (fail-closed, strict, no ignores)
+        run: pip-audit -r api/requirements-test.lock --require-hashes --strict
 
-      - name: Invalidate CloudFront cache
-        run: |
-          aws cloudfront create-invalidation \
-            --distribution-id ${{ secrets.CLOUDFRONT_DISTRIBUTION_ID }} \
-            --paths "/*"
-
-      - name: Deployment notification
-        if: success()
-        run: |
-          echo "✅ Deployment successful!"
-          echo "Website URL: ${{ secrets.WEBSITE_URL }}"
-
-  deploy-cdk:
-    name: Deploy Infrastructure (CDK)
-    runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[deploy-infra]')
-    
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: us-east-1
-
-      - name: Install CDK dependencies
-        working-directory: ./cdk
-        run: npm ci
-
-      - name: CDK Diff
-        working-directory: ./cdk
-        run: npm run diff
-
-      - name: CDK Deploy
-        working-directory: ./cdk
-        run: npm run deploy -- --require-approval never
-
-      - name: Infrastructure deployment notification
-        if: success()
-        run: echo "✅ Infrastructure deployment successful!"
+      - name: API unit/integration tests
+        run: python -m pytest api/tests -q
