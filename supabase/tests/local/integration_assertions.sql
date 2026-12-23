@@ -634,4 +634,372 @@ begin
   raise notice 'ok - 12b R4 boundary: 30 B rejected, 31 B accepted';
 end $$;
 
+-- =========================================================================
+-- 13. SA-07 direct-REST write matrix (T-037): the `authenticated` role's
+--     table DML is pinned, column by column, to exactly the write surface of
+--     the SECURITY INVOKER RPCs.
+--     13a catalog matrix: every live column of every public table is compared
+--         against the expected {insert, update} grant set, plus table-level
+--         SELECT/DELETE rows and the anon / service_role boundaries.
+--     13b behavioural matrix (as ALICE on her OWN rows): the RPC-set direct
+--         writes succeed; identity/derivation columns raise 42501 even though
+--         RLS would accept the row; then (as CAROL, naming ONLY granted
+--         columns) every cross-owner direct write is refused — by privileges it
+--         could not be, so the refusal proves owner-scoped RLS is intact.
+--     13c RPC round-trip (create -> update -> complete -> delete completed)
+--         still succeeds end-to-end: the grants were narrowed, not broken.
+-- =========================================================================
+do $$
+declare
+  t text; p text; c record;
+  want boolean; got boolean;
+  failures text := '';
+  matrix jsonb := $m${
+    "profiles":        { "insert": [],
+                         "update": ["display_name", "updated_at", "last_active_at"] },
+    "saved_sessions":  { "insert": ["owner_id", "session_id", "schema_version", "size",
+                                    "difficulty", "variant", "variant_version", "puzzle",
+                                    "grid", "elapsed_ms", "timer_status", "is_complete",
+                                    "moves", "mistakes", "hints_used", "version",
+                                    "created_at", "updated_at"],
+                         "update": ["schema_version", "size", "difficulty", "variant",
+                                    "variant_version", "grid", "elapsed_ms", "timer_status",
+                                    "moves", "mistakes", "hints_used", "version",
+                                    "updated_at"] },
+    "completed_games": { "insert": ["owner_id", "session_id", "size", "difficulty",
+                                    "variant", "variant_version", "elapsed_ms", "mistakes",
+                                    "hints_used", "completed_at", "idempotency_key"],
+                         "update": [] },
+    "progress":        { "insert": ["owner_id", "games_started", "by_variant", "updated_at"],
+                         "update": ["games_started", "games_completed",
+                                    "best_by_size_difficulty", "average_by_size_difficulty",
+                                    "current_streak", "mistakes", "hints_used", "by_variant",
+                                    "updated_at"] }
+  }$m$::jsonb;
+begin
+  foreach t in array array['profiles', 'saved_sessions', 'completed_games', 'progress'] loop
+    for c in
+      select a.attname
+        from pg_attribute a
+        join pg_class     cl on cl.oid = a.attrelid
+        join pg_namespace n  on n.oid  = cl.relnamespace
+       where n.nspname = 'public' and cl.relname = t
+         and a.attnum > 0 and not a.attisdropped
+       order by a.attnum
+    loop
+      foreach p in array array['insert', 'update'] loop
+        want := (matrix -> t -> p) ? c.attname;
+        got  := has_column_privilege('authenticated', 'public.' || t, c.attname, p);
+        if got is distinct from want then
+          failures := failures || format(' %s.%s %s got=%s want=%s;', t, c.attname, p, got, want);
+        end if;
+      end loop;
+    end loop;
+  end loop;
+  if failures <> '' then
+    raise exception 'ASSERTION FAILED: SA-07 column-grant matrix mismatch:%', failures;
+  end if;
+
+  -- table-level rows: DELETE only where an INVOKER RPC / prune trigger deletes;
+  -- SELECT everywhere (BFF read paths); anon has NOTHING; service_role keeps
+  -- only its profiles provisioning surface.
+  if has_table_privilege('authenticated', 'public.saved_sessions',  'delete') is distinct from true
+     or has_table_privilege('authenticated', 'public.completed_games', 'delete') is distinct from true
+     or has_table_privilege('authenticated', 'public.profiles',  'delete') is distinct from false
+     or has_table_privilege('authenticated', 'public.progress',  'delete') is distinct from false then
+    raise exception 'ASSERTION FAILED: SA-07 table-level DELETE matrix mismatch';
+  end if;
+  foreach t in array array['profiles', 'saved_sessions', 'completed_games', 'progress'] loop
+    if not has_table_privilege('authenticated', 'public.' || t, 'select') then
+      raise exception 'ASSERTION FAILED: SA-07 authenticated lost SELECT on %', t;
+    end if;
+    if has_table_privilege('anon', 'public.' || t, 'select')
+       or has_table_privilege('anon', 'public.' || t, 'insert')
+       or has_table_privilege('anon', 'public.' || t, 'update')
+       or has_table_privilege('anon', 'public.' || t, 'delete') then
+      raise exception 'ASSERTION FAILED: SA-07 anon holds direct DML on %', t;
+    end if;
+  end loop;
+  if not (has_table_privilege('service_role', 'public.profiles', 'select')
+          and has_table_privilege('service_role', 'public.profiles', 'insert')
+          and has_table_privilege('service_role', 'public.profiles', 'update'))
+     or has_table_privilege('service_role', 'public.profiles', 'delete')
+     or has_table_privilege('service_role', 'public.saved_sessions',  'select')
+     or has_table_privilege('service_role', 'public.completed_games', 'select')
+     or has_table_privilege('service_role', 'public.progress',        'select') then
+    raise exception 'ASSERTION FAILED: SA-07 service_role profiles boundary moved';
+  end if;
+  raise notice 'ok - 13a SA-07 grant matrix pinned in catalog (columns + table rows + anon/service_role)';
+end $$;
+
+do $$
+declare n int;
+begin
+  set local role authenticated;
+  set local request.jwt.claims = '{"sub":"aaaaaaaa-0000-4000-8000-000000000001"}';
+
+  -- --- ALLOWED self-writes (exactly the RPC column set) ---------------------
+  -- full-column INSERT of one's own active session (RPC INSERT shape)
+  insert into public.saved_sessions
+    (owner_id, session_id, schema_version, size, difficulty, variant,
+     variant_version, puzzle, grid, elapsed_ms, timer_status, is_complete,
+     moves, mistakes, hints_used, version, created_at, updated_at)
+  values ('aaaaaaaa-0000-4000-8000-000000000001',
+          'a0000000-0000-4000-8000-000000000013', 2, 4, null, 'classic', 1,
+          '[[1,2,3,4],[3,4,1,2],[2,1,4,3],[4,3,2,1]]'::jsonb,
+          '[[1,2,3,4],[3,4,1,2],[2,1,4,3],[4,3,2,1]]'::jsonb,
+          7, 'running', false, '[]'::jsonb, 0, 0, 1, now(), now());
+
+  -- granted UPDATE columns + version = old + 1 (trigger guard passes)
+  update public.saved_sessions
+     set elapsed_ms = 9, version = 2, updated_at = now()
+   where session_id = 'a0000000-0000-4000-8000-000000000013';
+  get diagnostics n = row_count;
+  if n <> 1 then raise exception 'ASSERTION FAILED: 13b narrow session update affected %', n; end if;
+
+  -- completed_games INSERT without game_id (server default) + self DELETE
+  insert into public.completed_games
+    (owner_id, session_id, size, elapsed_ms, completed_at)
+  values ('aaaaaaaa-0000-4000-8000-000000000001',
+          'a0000000-0000-4000-8000-0000000000d1', 4, 5, now());
+  get diagnostics n = row_count;
+  if n <> 1 then raise exception 'ASSERTION FAILED: 13b completed_games insert affected %', n; end if;
+  delete from public.completed_games
+   where owner_id = 'aaaaaaaa-0000-4000-8000-000000000001'
+     and session_id = 'a0000000-0000-4000-8000-0000000000d1';
+  get diagnostics n = row_count;
+  if n <> 1 then raise exception 'ASSERTION FAILED: 13b completed_games delete affected %', n; end if;
+
+  -- progress upsert with EXACTLY the RPC bootstrap/aggregate column set (no-op bump)
+  insert into public.progress (owner_id, games_started, by_variant, updated_at)
+  values ('aaaaaaaa-0000-4000-8000-000000000001', 0, '{}'::jsonb, now())
+  on conflict (owner_id) do update
+    set games_started = public.progress.games_started,
+        by_variant    = public.progress.by_variant,
+        updated_at    = now();
+  get diagnostics n = row_count;
+  if n <> 1 then raise exception 'ASSERTION FAILED: 13b progress upsert affected %', n; end if;
+
+  -- profiles self display_name update (granted column)
+  update public.profiles set display_name = 'Alice-Matrix'
+   where id = 'aaaaaaaa-0000-4000-8000-000000000001';
+  get diagnostics n = row_count;
+  if n <> 1 then raise exception 'ASSERTION FAILED: 13b profiles display_name update affected %', n; end if;
+
+  -- --- DENIED: ungranted columns on OWN rows (42501 = column grant; the
+  --     RLS WITH CHECK would otherwise accept these self-writes) -------------
+  -- saved_sessions: created_at / owner_id not in the UPDATE grant
+  begin
+    update public.saved_sessions set created_at = now() - interval '1 day'
+     where session_id = 'a0000000-0000-4000-8000-000000000013';
+    raise exception 'ASSERTION FAILED: 13b direct rewrite of created_at accepted';
+  exception when insufficient_privilege then null; end;
+  begin
+    update public.saved_sessions set owner_id = 'cccccccc-0000-4000-8000-000000000003'
+     where session_id = 'a0000000-0000-4000-8000-000000000013';
+    raise exception 'ASSERTION FAILED: 13b session re-key accepted';
+  exception when insufficient_privilege then null; end;
+
+  -- completed_games: explicit game_id INSERT refused; UPDATE surface absent
+  begin
+    insert into public.completed_games (game_id, owner_id, session_id, size, elapsed_ms)
+    values (gen_random_uuid(), 'aaaaaaaa-0000-4000-8000-000000000001',
+            'a0000000-0000-4000-8000-0000000000d2', 4, 5);
+    raise exception 'ASSERTION FAILED: 13b explicit game_id insert accepted';
+  exception when insufficient_privilege then null; end;
+  begin
+    update public.completed_games set elapsed_ms = 1
+     where owner_id = 'aaaaaaaa-0000-4000-8000-000000000001';
+    raise exception 'ASSERTION FAILED: 13b completed_games UPDATE accepted';
+  exception when insufficient_privilege then null; end;
+
+  -- progress: bootstrap-only INSERT; identity/schema columns not updatable;
+  -- DELETE never granted (rows leave only via the auth.users cascade)
+  begin
+    insert into public.progress (owner_id, games_completed)
+    values ('aaaaaaaa-0000-4000-8000-000000000001', 99)
+    on conflict (owner_id) do nothing;
+    raise exception 'ASSERTION FAILED: 13b progress INSERT outside bootstrap columns accepted';
+  exception when insufficient_privilege then null; end;
+  begin
+    update public.progress set schema_version = 1
+     where owner_id = 'aaaaaaaa-0000-4000-8000-000000000001';
+    raise exception 'ASSERTION FAILED: 13b progress schema_version spoof accepted';
+  exception when insufficient_privilege then null; end;
+  begin
+    update public.progress set owner_id = 'cccccccc-0000-4000-8000-000000000003'
+     where owner_id = 'aaaaaaaa-0000-4000-8000-000000000001';
+    raise exception 'ASSERTION FAILED: 13b progress re-key accepted';
+  exception when insufficient_privilege then null; end;
+  begin
+    delete from public.progress where owner_id = 'aaaaaaaa-0000-4000-8000-000000000001';
+    raise exception 'ASSERTION FAILED: 13b direct progress DELETE accepted';
+  exception when insufficient_privilege then null; end;
+
+  -- profiles: client has no INSERT/DELETE and no identity/email/status writes
+  begin
+    insert into public.profiles (id, google_sub)
+    values (gen_random_uuid(), 'matrix-clone-sub');
+    raise exception 'ASSERTION FAILED: 13b direct profiles INSERT accepted';
+  exception when insufficient_privilege then null; end;
+  begin
+    delete from public.profiles where id = 'aaaaaaaa-0000-4000-8000-000000000001';
+    raise exception 'ASSERTION FAILED: 13b direct profiles DELETE accepted';
+  exception when insufficient_privilege then null; end;
+  begin
+    update public.profiles set email = 'evil@example.invalid'
+     where id = 'aaaaaaaa-0000-4000-8000-000000000001';
+    raise exception 'ASSERTION FAILED: 13b profiles.email update accepted';
+  exception when insufficient_privilege then null; end;
+  begin
+    update public.profiles set status = 'deleting'
+     where id = 'aaaaaaaa-0000-4000-8000-000000000001';
+    raise exception 'ASSERTION FAILED: 13b profiles.status update accepted';
+  exception when insufficient_privilege then null; end;
+
+  -- cleanup of the direct session row (self DELETE granted — RPC surface)
+  delete from public.saved_sessions
+   where owner_id = 'aaaaaaaa-0000-4000-8000-000000000001'
+     and session_id = 'a0000000-0000-4000-8000-000000000013';
+  get diagnostics n = row_count;
+  if n <> 1 then raise exception 'ASSERTION FAILED: 13b self session DELETE affected %', n; end if;
+
+  raise notice 'ok - 13b SA-07 self-row direct write matrix (allowed vs 42501)';
+end $$;
+
+do $$
+declare n int; gs integer;
+begin
+  reset role;
+  select games_started into gs from public.progress
+   where owner_id = 'aaaaaaaa-0000-4000-8000-000000000001';
+
+  -- Cross-owner direct writes AS CAROL. Every column named below IS granted
+  -- to authenticated, so privileges cannot block these — each refusal/0-row
+  -- outcome is owner-scoped RLS doing its job (SA-07 narrowing kept it intact).
+  set local role authenticated;
+  set local request.jwt.claims = '{"sub":"cccccccc-0000-4000-8000-000000000003"}';
+
+  begin
+    insert into public.saved_sessions
+      (owner_id, session_id, schema_version, size, variant, variant_version,
+       puzzle, grid, elapsed_ms, timer_status, moves)
+    values ('aaaaaaaa-0000-4000-8000-000000000001',
+            'c0000000-0000-4000-8000-0000000000f1', 2, 4, 'classic', 1,
+            '[[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]]'::jsonb,
+            '[[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]]'::jsonb,
+            1, 'running', '[]'::jsonb);
+    raise exception 'ASSERTION FAILED: 13c carol direct-inserted a saved_session for alice';
+  exception when insufficient_privilege then null; end;
+  begin
+    insert into public.completed_games (owner_id, session_id, size, elapsed_ms)
+    values ('aaaaaaaa-0000-4000-8000-000000000001',
+            'c0000000-0000-4000-8000-0000000000f2', 4, 1);
+    raise exception 'ASSERTION FAILED: 13c carol direct-inserted completed_games for alice';
+  exception when insufficient_privilege then null; end;
+  begin
+    insert into public.progress (owner_id, games_started, by_variant, updated_at)
+    values ('aaaaaaaa-0000-4000-8000-000000000001', 5, '{}'::jsonb, now())
+    on conflict (owner_id) do update
+      set games_started = public.progress.games_started + 5, updated_at = now();
+    raise exception 'ASSERTION FAILED: 13c carol direct-upserted progress for alice';
+  exception when insufficient_privilege then null; end;
+
+  -- invisibility: RLS USING filters cross-owner rows to 0 affected
+  update public.saved_sessions set elapsed_ms = 5
+   where owner_id = 'aaaaaaaa-0000-4000-8000-000000000001';
+  get diagnostics n = row_count;
+  if n <> 0 then raise exception 'ASSERTION FAILED: 13c carol updated % alice sessions', n; end if;
+  update public.progress set games_started = 999999
+   where owner_id = 'aaaaaaaa-0000-4000-8000-000000000001';
+  get diagnostics n = row_count;
+  if n <> 0 then raise exception 'ASSERTION FAILED: 13c carol updated % alice progress rows', n; end if;
+  delete from public.completed_games
+   where owner_id = 'aaaaaaaa-0000-4000-8000-000000000001';
+  get diagnostics n = row_count;
+  if n <> 0 then raise exception 'ASSERTION FAILED: 13c carol deleted % alice completed rows', n; end if;
+  delete from public.saved_sessions
+   where owner_id = 'aaaaaaaa-0000-4000-8000-000000000001';
+  get diagnostics n = row_count;
+  if n <> 0 then raise exception 'ASSERTION FAILED: 13c carol deleted % alice sessions', n; end if;
+
+  reset role;
+  select games_started into n from public.progress
+   where owner_id = 'aaaaaaaa-0000-4000-8000-000000000001';
+  if n is distinct from gs then
+    raise exception 'ASSERTION FAILED: 13c alice progress games_started moved % -> %', gs, n;
+  end if;
+  raise notice 'ok - 13c SA-07 cross-owner direct writes rejected (RLS owner isolation)';
+end $$;
+
+-- =========================================================================
+-- 13d. INVOKER RPC round-trip after the grant narrowing: every write the
+--      RPCs perform (saved_sessions insert/update/delete, completed_games
+--      insert/delete + prune, full progress upsert surface, profiles
+--      self-touch) must still succeed — proves the minimal set is EXACT, not
+--      under-granted. Completion verification stays a BFF duty (§4.5): this
+--      test completes a solved 4x4 and asserts counter/variant bookkeeping.
+-- =========================================================================
+do $$
+declare res jsonb; n int; v integer; v_touch boolean;
+begin
+  set local role authenticated;
+  set local request.jwt.claims = '{"sub":"aaaaaaaa-0000-4000-8000-000000000001"}';
+
+  select public.app_create_or_update_session(
+    'a0000000-0000-4000-8000-0000000000f1'::uuid, 0,
+    $j${
+      "schemaVersion": 2, "size": 4, "variant": "classic", "variantVersion": 1,
+      "puzzle": [[1,2,3,4],[3,4,1,2],[2,1,4,3],[4,3,2,1]],
+      "grid":   [[1,2,3,4],[3,4,1,2],[2,1,4,3],[4,3,2,1]],
+      "moves": [[1,2,0,1]], "elapsedMs": 1500, "timerStatus": "running"
+    }$j$::jsonb) into res;
+  if res->>'version' <> '1' then
+    raise exception 'ASSERTION FAILED: 13d create returned %', res;
+  end if;
+
+  select public.app_create_or_update_session(
+    'a0000000-0000-4000-8000-0000000000f1'::uuid, 1,
+    $j${
+      "schemaVersion": 2, "size": 4, "variant": "classic", "variantVersion": 1,
+      "puzzle": [[1,2,3,4],[3,4,1,2],[2,1,4,3],[4,3,2,1]],
+      "grid":   [[1,2,3,4],[3,4,1,2],[2,1,4,3],[4,3,2,1]],
+      "moves": [[1,2,0,1],[1,2,1,0]], "elapsedMs": 1800, "timerStatus": "paused"
+    }$j$::jsonb) into res;
+  if res->>'version' <> '2' then
+    raise exception 'ASSERTION FAILED: 13d update returned %', res;
+  end if;
+
+  select public.app_complete_session(
+    'a0000000-0000-4000-8000-0000000000f1'::uuid, 2, 1800, 1, 0) into res;
+  if not (res ? 'gameId') or res->>'alreadyCompleted' <> 'false' then
+    raise exception 'ASSERTION FAILED: 13d complete returned %', res;
+  end if;
+
+  select public.app_delete_session(
+    'a0000000-0000-4000-8000-0000000000f1'::uuid, 'completed') into res;
+  if res->>'deleted' <> 'true' then
+    raise exception 'ASSERTION FAILED: 13d delete completed returned %', res;
+  end if;
+
+  select public.app_touch_activity() into v_touch;  -- profiles last_active_at self-touch
+  select count(*) into n from public.saved_sessions
+   where owner_id = 'aaaaaaaa-0000-4000-8000-000000000001';
+  if n <> 0 then raise exception 'ASSERTION FAILED: 13d active rows left: %', n; end if;
+  select count(*) into n from public.completed_games
+   where owner_id = 'aaaaaaaa-0000-4000-8000-000000000001';
+  if n <> 1 then raise exception 'ASSERTION FAILED: 13d completed rows: % (want 1)', n; end if;
+  select games_started, games_completed into n, v from public.progress
+   where owner_id = 'aaaaaaaa-0000-4000-8000-000000000001';
+  if n <> 2 or v <> 1 then
+    raise exception 'ASSERTION FAILED: 13d progress started/completed = %/% (want 2/1)', n, v;
+  end if;
+  select (by_variant #>> '{classic,gamesStarted}')::integer into v from public.progress
+   where owner_id = 'aaaaaaaa-0000-4000-8000-000000000001';
+  if v <> 2 then
+    raise exception 'ASSERTION FAILED: 13d by_variant classic gamesStarted = % (want 2)', v;
+  end if;
+  raise notice 'ok - 13d INVOKER RPC round-trip intact after grant narrowing';
+end $$;
+
 select 'T-003 INTEGRATION ASSERTIONS: ALL PASSED' as result;

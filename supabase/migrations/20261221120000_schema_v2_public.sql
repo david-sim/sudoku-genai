@@ -21,19 +21,30 @@
 --     SECURITY INVOKER RPCs in migration 4. The `authenticated` DML grants
 --     below exist SOLELY because a SECURITY INVOKER function executes with the
 --     calling role's table privileges — without them every RPC would fail
---     42501. They are safe ONLY because the browser never holds a Supabase JWT
---     (ADR-8): the BFF is the sole holder of user tokens and invokes these RPCs
---     on the user's behalf. The grants are bounded by owner-scoped RLS (an
---     auth.uid() ownership test + the active-profile gate on every policy),
---     trigger caps (20 active sessions / 100 completed summaries) and table
---     constraints (grid/move/clue validation). Residual trust model (R3,
---     documented and accepted): a holder of an authenticated credential can
---     still write ITS OWN rows — self-writes to saved_sessions /
---     completed_games / progress and the last_active_at self-touch; progress
---     is recomputable from stored rows, so the exposure is self-integrity per
---     user, never cross-user. Completion verification (§4.5 rule-validity +
---     uniqueness) is a BFF responsibility BEFORE calling the RPC — the DB RPC
---     stores what the caller submits and does not verify a solve.
+--     42501. SA-07 disposition: those DML grants are COLUMN-LEVEL and pinned to
+--     the minimal write set of the RPCs (see the grants block below): direct
+--     REST writers get no identity/derivation columns — completed_games.game_id,
+--     progress.owner_id / progress.schema_version (and every other progress
+--     INSERT target beyond the RPC bootstrap set), and all saved_sessions
+--     INSERT-excluded columns on UPDATE are refused 42501 regardless of RLS.
+--     DELETE has no column granularity in PostgreSQL and is granted only where
+--     an INVOKER RPC (or the prune trigger) deletes. They are safe ONLY because
+--     the browser never holds a Supabase JWT (ADR-8): the BFF is the sole
+--     holder of user tokens and invokes these RPCs on the user's behalf. The
+--     grants are bounded by owner-scoped RLS (an auth.uid() ownership test +
+--     the active-profile gate on every policy), trigger caps (20 active
+--     sessions / 100 completed summaries, version = old + 1, puzzle/identity
+--     immutability) and table constraints (grid/move/clue validation).
+--     Residual trust model (R3, documented): a holder of an authenticated
+--     credential can still write ITS OWN rows through the RPC column set —
+--     self-writes to saved_sessions / completed_games / progress aggregates and
+--     the display_name/last_active_at self-touch; progress is recomputable from
+--     stored rows, so the exposure stays self-integrity per user, never
+--     cross-user. Completion verification (§4.5 rule-validity + uniqueness) is
+--     a BFF responsibility BEFORE calling the RPC — the DB RPC stores what the
+--     caller submits and does not verify a solve. The write matrix is pinned by
+--     contract assertions in supabase/tests/local/integration_assertions.sql
+--     (section 13) and supabase/tests/database/02_rls_isolation.sql.
 -- =============================================================================
 
 -- ---------------------------------------------------------------------------
@@ -381,20 +392,56 @@ grant update (display_name, updated_at, last_active_at) on table public.profiles
 -- Session/game/progress DML used exclusively through the SECURITY INVOKER
 -- RPCs; every statement remains owner-scoped by RLS WITH CHECK and bounded
 -- by the table constraints + trigger caps above/below.
--- R1: saved_sessions UPDATE is column-narrowed to exactly the columns
--- app_create_or_update_session writes. owner_id, session_id, puzzle,
--- is_complete and created_at are NOT writable through the client role at all.
--- `version` stays in the grant because the INVOKER RPC itself writes
--- version = old + 1; the immutability trigger below pins EVERY update
--- (direct REST included) to version = old.version + 1, so a REST writer
--- cannot roll back or skip versions.
-grant insert, delete on table public.saved_sessions to authenticated;
+-- SA-07: the grants below are the MINIMAL COLUMN SET the RPCs write — a
+-- direct REST write can neither exceed an RPC's write surface nor touch
+-- identity/derivation columns at all:
+--   * saved_sessions INSERT lists exactly the app_create_or_update_session
+--     column list (is_complete is named by the RPC but the table CHECK pins it
+--     to false; version/created_at are named but trigger/constraint-guarded).
+--   * R1: saved_sessions UPDATE is column-narrowed to exactly the columns
+--     app_create_or_update_session writes. owner_id, session_id, puzzle,
+--     is_complete and created_at are NOT writable through the client role at
+--     all. `version` stays in the grant because the INVOKER RPC itself writes
+--     version = old + 1; the immutability trigger below pins EVERY update
+--     (direct REST included) to version = old.version + 1, so a REST writer
+--     cannot roll back or skip versions.
+--   * completed_games INSERT excludes game_id: clients can never pre-pick or
+--     overwrite a game id; it is always the server-side gen_random_uuid()
+--     default. There is NO completed_games UPDATE grant (rows are
+--     insert-once / delete-only), so stored summaries are immutable to direct
+--     writes. DELETE is table-level (no column variant) and is required by
+--     app_complete_session, app_delete_session and the 100-cap prune trigger —
+--     owner-scoped by RLS.
+--   * progress INSERT is limited to the bootstrap set the RPCs actually name
+--     (owner_id, games_started, by_variant, updated_at); progress UPDATE covers
+--     only the recomputable aggregates the RPCs SET, and EXCLUDES owner_id and
+--     schema_version, so a REST writer can never re-key a progress row to
+--     another owner nor spoof the row's schema version.
+--   * progress DELETE is NOT granted (rows leave only via the auth.users
+--     cascade); profiles INSERT/DELETE are NOT granted (service path only).
+grant insert (owner_id, session_id, schema_version, size, difficulty,
+              variant, variant_version, puzzle, grid, elapsed_ms,
+              timer_status, is_complete, moves, mistakes, hints_used,
+              version, created_at, updated_at)
+  on table public.saved_sessions to authenticated;
 grant update (schema_version, size, difficulty, variant, variant_version,
               grid, elapsed_ms, timer_status, moves, mistakes, hints_used,
               version, updated_at)
   on table public.saved_sessions to authenticated;
-grant insert, delete          on table public.completed_games to authenticated;
-grant insert, update          on table public.progress        to authenticated;
+grant delete on table public.saved_sessions to authenticated;
+
+grant insert (owner_id, session_id, size, difficulty, variant,
+              variant_version, elapsed_ms, mistakes, hints_used,
+              completed_at, idempotency_key)
+  on table public.completed_games to authenticated;
+grant delete on table public.completed_games to authenticated;
+
+grant insert (owner_id, games_started, by_variant, updated_at)
+  on table public.progress to authenticated;
+grant update (games_started, games_completed, best_by_size_difficulty,
+              average_by_size_difficulty, current_streak, mistakes,
+              hints_used, by_variant, updated_at)
+  on table public.progress to authenticated;
 
 -- service_role keeps its normal Supabase BYPASSRLS service path (used by the
 -- BFF Admin operations only; never for ordinary user data access §16.10.4):
