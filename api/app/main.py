@@ -1,16 +1,20 @@
 """FastAPI application factory (`app.main:app` — Render startCommand, rootDir api).
 
-Middleware (all `/api/*`): X-Request-ID assignment/echo, hard 65,536-byte body
-cap enforced from the actual stream before parsing (413), and the approved
-§6.5/REQ-021 header policy from `app.security.api_security_headers` on **every**
-response (success, redirect, error): strict CSP (no `unsafe-inline`/
-`unsafe-eval`/wildcards), `nosniff`, `X-Frame-Options: DENY`, `no-referrer`
-(stricter than the §6.5 document baseline, which the static origin carries),
-Permissions-Policy, COOP/CORP `same-origin`, `Cache-Control: no-store` +
-`Pragma: no-cache`, and HSTS in production (https-enforced) only. JSON-only
-error envelope for every failure including validation and unexpected
-exceptions, and a redacted access log line (no query strings, cookies or
-bodies). No CORS middleware exists — the design is same-origin only (§16.10.2).
+Middleware (all `/api/*`): TrustedHost gate rejecting mismatched ``Host``
+headers with 400 before anything else sees the request (SA-03 residual —
+``request.url``/access-log poisoning), X-Request-ID assignment/echo, hard
+65,536-byte body cap enforced from the actual stream before parsing (413), and
+the approved §6.5/REQ-021 header policy from `app.security.api_security_headers`
+on **every** response (success, redirect, error): strict CSP (no
+`unsafe-inline`/`unsafe-eval`/wildcards), `nosniff`, `X-Frame-Options: DENY`,
+`no-referrer` (stricter than the §6.5 document baseline, which the static
+origin carries), Permissions-Policy, COOP/CORP `same-origin`,
+`Cache-Control: no-store` + `Pragma: no-cache`, and HSTS in production
+(https-enforced) only. JSON-only error envelope for every failure including
+validation and unexpected exceptions, and a redacted access log line (no query
+strings, cookies or bodies). Client-IP buckets resolve from the single trusted
+proxy hop only (SA-10, see `app.security`). No CORS middleware exists — the
+design is same-origin only (§16.10.2).
 """
 
 from __future__ import annotations
@@ -33,7 +37,7 @@ from .errors import ApiError
 from .idempotency import IdempotencyService
 from .ratelimit import RateLimiter
 from .redaction import get_logger, install_logging, safe_fields
-from .security import api_security_headers
+from .security import api_security_headers, check_trusted_host
 from .session import SessionService, SystemClock
 from .supabase import DataPlane, SupabaseGateway
 
@@ -106,13 +110,18 @@ def create_app(
         app.state.ctx = _build()
 
     # ------------------------------------------------------------------
-    def _security_headers() -> dict[str, str]:
-        """Approved §6.5 header policy, with HSTS gated to production https."""
+    def _current_config() -> Optional[Config]:
+        """Resolved config: startup ctx first, injected config second, else None."""
         ctx: Optional[AppContext] = app.state.ctx
         if ctx is not None:
-            environment = ctx.config.environment
-        elif config is not None:
-            environment = config.environment
+            return ctx.config
+        return config
+
+    def _security_headers() -> dict[str, str]:
+        """Approved §6.5 header policy, with HSTS gated to production https."""
+        cfg = _current_config()
+        if cfg is not None:
+            environment = cfg.environment
         else:
             environment = "production"  # fail closed before config resolution
         return api_security_headers(environment)
@@ -124,6 +133,15 @@ def create_app(
         if not _REQUEST_ID_RE.match(rid):
             rid = uuid.uuid4().hex
         request.state.request_id = rid
+
+        # SA-03 residual: TrustedHost gate first — a mismatched Host must never
+        # reach routing, the access log or any request.url consumer. Fail-closed
+        # when no config is resolvable yet.
+        cfg = _current_config()
+        if cfg is None or check_trusted_host(request, cfg) is not None:
+            return _pre_error(
+                request, ApiError("VALIDATION_FAILED", detail="HOST"), 400
+            )
 
         if request.method in ("POST", "PUT", "PATCH", "DELETE"):
             declared = request.headers.get("content-length")
