@@ -476,3 +476,324 @@ def test_no_cors_headers_anywhere(bundle):
         bundle.client.post("/api/auth/signout", headers=bundle.headers(csrf)),
     ):
         assert "access-control-allow-origin" not in resp.headers
+
+
+# ---------------------------------------------------------------------------
+# SA-08 (T-036): refresh decisions are fenced by the FOR UPDATE row lock;
+# when a refresh is required but no gateway is wired, resolution FAILS CLOSED.
+# ---------------------------------------------------------------------------
+
+import asyncio
+import contextvars
+from contextlib import asynccontextmanager
+
+from app.errors import ApiError
+from app.security import SESSION_COOKIE_NAME
+from support.fake_db import FakeDb
+
+
+class TxLockingFakeDb(FakeDb):
+    """FakeDb with per-row advisory locks approximating SELECT ... FOR UPDATE.
+
+    ``transaction()`` mirrors ``AsyncpgAppPrivateDb``'s ContextVar-bound
+    connection: a lock acquired by ``lock_session`` inside the context is held
+    until the context exits — across awaits — so a concurrent resolver fences
+    on the rotated token instead of presenting the single-use refresh
+    credential twice.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._row_locks: dict = {}
+        self._tx_held = contextvars.ContextVar("tx_held_locks", default=None)
+
+    def _lock_for(self, id_hash: str) -> asyncio.Lock:
+        lock = self._row_locks.get(id_hash)
+        if lock is None:
+            lock = self._row_locks[id_hash] = asyncio.Lock()
+        return lock
+
+    @asynccontextmanager
+    async def transaction(self):
+        held: list = []
+        token = self._tx_held.set(held)
+        try:
+            yield
+        finally:
+            for lock in reversed(held):
+                lock.release()
+            self._tx_held.reset(token)
+
+    async def lock_session(self, id_hash):
+        held = self._tx_held.get()
+        if held is None:  # outside a transaction: plain FakeDb semantics
+            return await super().lock_session(id_hash)
+        lock = self._lock_for(id_hash)
+        await lock.acquire()
+        held.append(lock)
+        return await super().lock_session(id_hash)
+
+
+class _Req:
+    """Request seam: app.security.read_cookie only needs ``.cookies``."""
+
+    def __init__(self, cookies: dict):
+        self.cookies = cookies
+
+
+class _RefreshSpy:
+    """Counts presented refresh tokens and forces interleaving at awaits."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.presented: list = []
+
+    async def refresh(self, refresh_token: str):
+        self.presented.append(refresh_token)
+        await asyncio.sleep(0)  # let the peer reach its decision window
+        await asyncio.sleep(0)
+        return await self.inner.refresh(refresh_token)
+
+    async def logout(self, access_token: str):
+        return await self.inner.logout(access_token)
+
+
+def _locking_seam(bundle):
+    """Point the SessionService at the locking fake (rows stay shared)."""
+    txdb = TxLockingFakeDb()
+    txdb.sessions = bundle.db.sessions
+    bundle.ctx.sessions._db = txdb
+    return txdb
+
+
+def test_concurrent_refresh_under_row_lock_presents_once(bundle):
+    from lib.crypto import sha256_hex
+
+    bundle.login("alice")
+    sid, old_row = _force_expired_access(bundle)
+    id_hash = sha256_hex(sid)
+    txdb = _locking_seam(bundle)
+    spy = _RefreshSpy(bundle.ctx.gateway)
+    bundle.ctx.sessions._gateway = spy
+
+    async def drive():
+        return await asyncio.gather(
+            bundle.ctx.sessions.resolve(_Req({SESSION_COOKIE_NAME: sid})),
+            bundle.ctx.sessions.resolve(_Req({SESSION_COOKIE_NAME: sid})),
+        )
+
+    ac1, ac2 = asyncio.run(drive())
+
+    assert len(spy.presented) == 1               # single-use credential shown once
+    assert ac1.access_token == ac2.access_token  # peer fenced on the rotation
+    row = txdb.sessions[id_hash]
+    assert row.revoked_at is None
+    assert row.access_token_ciphertext != old_row.access_token_ciphertext
+
+
+def test_rejected_refresh_under_transaction_revokes_and_commits(bundle):
+    from lib.crypto import sha256_hex
+
+    bundle.login("alice")
+    sid, old_row = _force_expired_access(bundle)
+    id_hash = sha256_hex(sid)
+    txdb = _locking_seam(bundle)
+    bundle.sb.revoke_refresh(old_row.user_id)  # credential already burned upstream
+
+    with pytest.raises(ApiError) as excinfo:
+        asyncio.run(bundle.ctx.sessions.resolve(_Req({SESSION_COOKIE_NAME: sid})))
+    assert excinfo.value.code == "REAUTH_REQUIRED"
+    # the reuse revocation happened INSIDE the transaction but must survive
+    # the 401 that is raised after it closes (raise-inside would roll it back):
+    row = txdb.sessions[id_hash]
+    assert row.revoked_at is not None
+    assert row.revoke_reason == "refresh_reuse"
+
+
+def test_concurrent_refresh_without_locking_is_caught_as_reuse(bundle):
+    # Control: FakeDb has no transaction() -> the legacy unpadded window that
+    # SA-08 closes. Reuse detection must still kill the session.
+    from lib.crypto import sha256_hex
+
+    bundle.login("alice")
+    sid, old_row = _force_expired_access(bundle)
+    id_hash = sha256_hex(sid)
+    spy = _RefreshSpy(bundle.ctx.gateway)
+    bundle.ctx.sessions._gateway = spy
+
+    async def drive():
+        return await asyncio.gather(
+            bundle.ctx.sessions.resolve(_Req({SESSION_COOKIE_NAME: sid})),
+            bundle.ctx.sessions.resolve(_Req({SESSION_COOKIE_NAME: sid})),
+            return_exceptions=True,
+        )
+
+    results = asyncio.run(drive())
+    assert len(spy.presented) == 2               # same credential presented twice
+    failures = [r for r in results if isinstance(r, ApiError)]
+    assert len(failures) == 1
+    assert failures[0].code == "REAUTH_REQUIRED"
+    assert bundle.db.sessions[id_hash].revoke_reason == "refresh_reuse"
+
+
+def test_refresh_without_gateway_fails_closed(bundle):
+    bundle.login("alice")
+    _force_expired_access(bundle)
+    bundle.ctx.sessions._gateway = None
+
+    resp = bundle.client.get("/api/v1/me")
+    assert resp.status_code == 401
+    assert resp.json()["error"]["code"] == "REAUTH_REQUIRED"
+    assert cookie_attr(resp, "__Host-session")["max-age"] == "0"
+    # the near-expired stored token never reached the data plane and the
+    # refresh credential was not burned upstream either:
+    assert all(not entry["used"] for entry in bundle.sb.refreshes.values())
+
+
+# ---------------------------------------------------------------------------
+# SA-09 (T-036): provider id_token re-verification, stored-binding check and
+# explicit handling of the swallowed upsert 409. Failures map to 401
+# AUTH_REQUIRED with machine detail only (GOOGLE_SUB / SUBJECT / CONFLICT);
+# ids, subs and emails never leave the process (FORBIDDEN_LOG_KEYS).
+# ---------------------------------------------------------------------------
+
+GOOGLE_ISS = "https://accounts.google.com"
+
+
+def _make_id_token(bundle, name: str, **overrides) -> str:
+    from app.jwt_verify import encode_rs256_for_tests
+    from support.fake_supabase import get_keyring
+
+    now = int(bundle.clock.now().timestamp())
+    claims = {
+        "iss": GOOGLE_ISS,
+        "aud": bundle.config.google_client_id,
+        "sub": f"google-sub-{name}",
+        "iat": now - 10,
+        "exp": now + 600,
+        "email": f"{name}@example.test",
+    }
+    claims.update(overrides)
+    private_key, _jwk = get_keyring()
+    return encode_rs256_for_tests(claims, private_key=private_key, kid="test-k1")
+
+
+def _attach_id_token(bundle, monkeypatch, name: str, overrides: dict) -> None:
+    """GoTrue-shaped: the exchange returns the given id_token with the pair."""
+    gateway = bundle.ctx.gateway
+    real = type(gateway).exchange_code.__get__(gateway)  # un-patched original
+
+    async def exchange(code, verifier):
+        tokens = await real(code, verifier)
+        return replace(tokens, id_token=_make_id_token(bundle, name, **overrides))
+
+    monkeypatch.setattr(gateway, "exchange_code", exchange)
+
+
+def _attempt(bundle, monkeypatch, name: str, *, overrides=None):
+    uid = bundle.sb.create_user(name)
+    _attach_id_token(bundle, monkeypatch, name, overrides or {})
+    bundle.client.cookies.clear()
+    state, challenge, _ = start_login(bundle)
+    resp = bundle.client.get(
+        "/api/auth/callback",
+        params={"code": bundle.sb.seed_code(uid, challenge), "state": state},
+        follow_redirects=False,
+    )
+    return uid, resp
+
+
+def test_callback_accepts_verified_id_token_matching_identity(bundle, monkeypatch):
+    uid, resp = _attempt(bundle, monkeypatch, "alice")
+    assert resp.status_code == 303, resp.text
+    assert bundle.sb.profiles[uid]["google_sub"] == "google-sub-alice"
+    bootstrap = bundle.client.get("/api/auth/session")
+    assert bootstrap.json()["authenticated"] is True
+
+
+def test_id_token_claim_matrix_fails_closed(bundle, monkeypatch):
+    now = int(START.timestamp())
+    cases = {
+        "sub_mismatch": {"sub": "google-sub-mallory"},
+        "bad_audience": {"aud": "some-other-client"},
+        "bad_issuer": {"iss": "https://accounts.evil.example"},
+        "expired": {"exp": now - 100},
+        "not_yet_valid": {"nbf": now + 3600},
+        "unexpected_nonce": {"nonce": "challenge-from-a-foreign-flow"},
+        "empty_subject": {"sub": ""},
+    }
+    for index, (label, override) in enumerate(cases.items()):
+        uid, resp = _attempt(bundle, monkeypatch, f"victim{index}",
+                             overrides=override)
+        assert resp.status_code == 401, label
+        err = resp.json()["error"]
+        assert err["code"] == "AUTH_REQUIRED" and err["detail"] == "GOOGLE_SUB", label
+        assert "__Host-session" not in bundle.client.cookies, label
+        assert uid not in bundle.sb.profiles, label  # no partial state
+
+
+def test_relinked_google_identity_is_refused(bundle):
+    bundle.login("alice")
+    uid = next(iter(bundle.sb.profiles))
+    assert bundle.sb.profiles[uid]["google_sub"] == "google-sub-alice"
+    # upstream, the auth user got attached to a different Google account:
+    bundle.sb.users[uid]["identities"][0]["identity_id"] = "google-sub-mallory"
+    bundle.client.cookies.clear()
+    state, challenge, _ = start_login(bundle)
+    resp = bundle.client.get(
+        "/api/auth/callback",
+        params={"code": bundle.sb.seed_code(uid, challenge), "state": state},
+        follow_redirects=False,
+    )
+    assert resp.status_code == 401
+    err = resp.json()["error"]
+    assert err["code"] == "AUTH_REQUIRED" and err["detail"] == "SUBJECT"
+    # stored binding untouched; the refusal issued NO new session (the
+    # original, legitimate sign-in stays live)
+    assert bundle.sb.profiles[uid]["google_sub"] == "google-sub-alice"
+    live = [
+        r for r in bundle.db.sessions.values()
+        if r.user_id == uid and r.revoked_at is None
+    ]
+    assert len(live) == 1
+
+
+def test_duplicate_google_sub_conflict_is_explicit(bundle):
+    bundle.login("alice")
+    alice_uid = next(iter(bundle.sb.profiles))
+    alice_sub = bundle.sb.profiles[alice_uid]["google_sub"]
+    bob = bundle.sb.create_user("bob")
+    bundle.sb.users[bob]["identities"][0]["identity_id"] = alice_sub
+    bundle.client.cookies.clear()
+    state, challenge, _ = start_login(bundle)
+    resp = bundle.client.get(
+        "/api/auth/callback",
+        params={"code": bundle.sb.seed_code(bob, challenge), "state": state},
+        follow_redirects=False,
+    )
+    assert resp.status_code == 401
+    err = resp.json()["error"]
+    assert err["code"] == "AUTH_REQUIRED" and err["detail"] == "CONFLICT"
+    # the swallowed 409 was detected by the read-back: no row for bob, and
+    # alice's binding is untouched
+    assert bob not in bundle.sb.profiles
+    assert bundle.sb.profiles[alice_uid]["google_sub"] == alice_sub
+
+
+def test_binding_readback_dependency_failure_not_bypassed(bundle, monkeypatch):
+    bundle.login("alice")
+    uid = next(iter(bundle.sb.profiles))
+
+    async def boom(*args, **kwargs):
+        raise ApiError("DEPENDENCY_UNAVAILABLE")
+
+    monkeypatch.setattr(bundle.ctx.gateway, "admin_select", boom)
+    bundle.client.cookies.clear()
+    state, challenge, _ = start_login(bundle)
+    resp = bundle.client.get(
+        "/api/auth/callback",
+        params={"code": bundle.sb.seed_code(uid, challenge), "state": state},
+        follow_redirects=False,
+    )
+    assert resp.status_code == 503
+    assert resp.json()["error"]["code"] == "DEPENDENCY_UNAVAILABLE"

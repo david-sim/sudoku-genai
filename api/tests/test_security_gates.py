@@ -230,3 +230,85 @@ def test_upstream_revoked_access_token_yields_401(bundle):
     # RLS/INVOKER refusal (42501) maps to AUTH_REQUIRED, never 500/leak
     assert resp.status_code == 401
     assert resp.json()["error"]["code"] in {"AUTH_REQUIRED", "REAUTH_REQUIRED"}
+
+
+# ---------------------------------------------------------------------------
+# SA-12 (T-036): completion verification runs off the event loop under ONE
+# overall deadline; exceeding it fails closed (503) without recording the
+# game and releases the idempotency reservation for a later retry.
+# ---------------------------------------------------------------------------
+
+import asyncio
+import time
+
+
+def _store_solved_session(bundle, csrf) -> str:
+    puzzle, grid = make_unique_puzzle(4)
+    sid = str(uuid.uuid4())
+    put = bundle.client.put(
+        f"/api/v1/sessions/{sid}",
+        json={"session": session_obj(sid, puzzle, grid), "expectedVersion": 0},
+        headers={**bundle.headers(csrf), "Idempotency-Key": f"store-{sid}"},
+    )
+    assert put.status_code == 201, put.text
+    return sid
+
+
+def _complete(bundle, csrf, sid, key):
+    return bundle.client.post(
+        f"/api/v1/sessions/{sid}/complete",
+        json={"expectedVersion": 1},
+        headers={**bundle.headers(csrf), "Idempotency-Key": key},
+    )
+
+
+def test_completion_verify_runs_off_the_event_loop(bundle, monkeypatch):
+    from app import routes_data
+
+    csrf = bundle.login("alice")
+    sid = _store_solved_session(bundle, csrf)
+
+    real = routes_data.verify_completion
+    where = []
+
+    def spy(puzzle, grid, size, **kwargs):
+        try:
+            asyncio.get_running_loop()
+            where.append("event-loop")  # would starve every other request
+        except RuntimeError:
+            where.append("worker-thread")  # correct: default executor
+        return real(puzzle, grid, size, **kwargs)
+
+    monkeypatch.setattr(routes_data, "verify_completion", spy)
+    resp = _complete(bundle, csrf, sid, f"done-{sid}")
+    assert resp.status_code == 200, resp.text
+    assert where == ["worker-thread"]
+
+
+def test_completion_verify_deadline_fails_closed(bundle, monkeypatch):
+    from app import routes_data
+
+    csrf = bundle.login("alice")
+    sid = _store_solved_session(bundle, csrf)
+
+    def slow(puzzle, grid, size, **kwargs):
+        time.sleep(0.5)
+        raise AssertionError("unreachable within the 0.05 s deadline")
+
+    monkeypatch.setattr(routes_data, "verify_completion", slow)
+    monkeypatch.setattr(routes_data, "VERIFY_DEADLINE_SECONDS", 0.05)
+
+    key = f"slow-{sid}"
+    resp = _complete(bundle, csrf, sid, key)
+    assert resp.status_code == 503, resp.text
+    assert resp.json()["error"]["code"] == "DEPENDENCY_UNAVAILABLE"
+    # fail closed: the game was never recorded and the session stays active
+    assert all(k[1] != sid for k in bundle.sb.completed)
+    got = bundle.client.get(f"/api/v1/sessions/{sid}")
+    assert got.status_code == 200 and got.json()["version"] == 1
+
+    # the timed-out attempt released its idempotency reservation: once the
+    # verifier is healthy again, the SAME key can complete normally
+    monkeypatch.undo()
+    resp = _complete(bundle, csrf, sid, key)
+    assert resp.status_code == 200, resp.text

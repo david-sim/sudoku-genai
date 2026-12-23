@@ -15,6 +15,9 @@ Design rules:
   ``503 DEPENDENCY_UNAVAILABLE`` (fail closed, §4.1) and never surface SQL text.
 * The concrete driver (``asyncpg``) is imported lazily so the app package — and
   the whole test suite — loads and runs without it or a database.
+* :meth:`AsyncpgAppPrivateDb.transaction` binds ONE pooled connection to the
+  current task so a ``SELECT ... FOR UPDATE`` row lock survives across awaits
+  (SA-08, T-036); statements issued inside the context join it automatically.
 * An in-memory implementation of the same protocol lives in
   ``api/tests/support/fake_db.py`` (test seam; the SQL contract tests in
   ``supabase/tests`` remain the behavioural proof for the real database).
@@ -22,9 +25,11 @@ Design rules:
 
 from __future__ import annotations
 
+import contextvars
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Protocol
+from typing import Any, Optional, Protocol
 
 SCHEMA = "app_private"
 
@@ -83,6 +88,7 @@ class IdempotencyRow:
 
 
 # --- statements ($n placeholders only; see module docstring) ------------------
+
 
 SQL_INSERT_SESSION = f"""
 insert into {SCHEMA}.bff_sessions (
@@ -265,7 +271,13 @@ select count(*)::int as n from {SCHEMA}.bff_sessions
 
 
 class AppPrivateDb(Protocol):
-    """Everything the BFF needs from ``app_private`` (async, least privilege)."""
+    """Everything the BFF needs from ``app_private`` (async, least privilege).
+
+    ``transaction()`` is intentionally NOT part of this protocol: it is an
+    optional capability of the real driver (:class:`AsyncpgAppPrivateDb`) that
+    :mod:`app.session` discovers via ``getattr``; the in-memory test seam
+    falls back to the unpadded single-row read.
+    """
 
     async def insert_session(self, row: BffSessionRow) -> None: ...
     async def get_session(self, id_hash: str) -> BffSessionRow | None: ...
@@ -363,6 +375,11 @@ class AsyncpgAppPrivateDb:
         self._pool: Any | None = None
         self._pool_factory = pool_factory
         self._lock_any = False
+        # Connection bound to the current task by ``transaction()`` (SA-08).
+        # ContextVar (not an attribute) so concurrent tasks never share state.
+        self._tx_conn: contextvars.ContextVar[Optional[Any]] = contextvars.ContextVar(
+            "bff_private_tx_connection", default=None
+        )
 
     async def _acquire(self):
         if self._pool is None:
@@ -392,41 +409,88 @@ class AsyncpgAppPrivateDb:
             dsn, min_size=1, max_size=5, ssl=sslmode or "require"
         )
 
+    async def _connection(self) -> tuple[Any, bool]:
+        """(connection, owned) — inside ``transaction()`` the bound one joins."""
+        bound = self._tx_conn.get()
+        if bound is not None:
+            return bound, False
+        return await self._acquire(), True
+
+    async def _release(self, connection: Any) -> None:
+        try:
+            if self._pool is not None:
+                await self._pool.release(connection)
+        except Exception:  # pragma: no cover - pool state, never user data
+            pass
+
     async def _fetch(self, sql: str, *args: Any):
-        connection = await self._acquire()
+        connection, owned = await self._connection()
         try:
             return await connection.fetch(sql, *args)
         except Exception as exc:
             raise DbUnavailable("bff_private query failed") from exc
         finally:
-            try:
-                await self._pool.release(connection)
-            except Exception:  # pragma: no cover - pool state, never user data
-                pass
+            if owned:
+                await self._release(connection)
 
     async def _fetchrow(self, sql: str, *args: Any):
-        connection = await self._acquire()
+        connection, owned = await self._connection()
         try:
             return await connection.fetchrow(sql, *args)
         except Exception as exc:
             raise DbUnavailable("bff_private query failed") from exc
         finally:
-            try:
-                await self._pool.release(connection)
-            except Exception:  # pragma: no cover
-                pass
+            if owned:
+                await self._release(connection)
 
     async def _execute(self, sql: str, *args: Any) -> str:
-        connection = await self._acquire()
+        connection, owned = await self._connection()
         try:
             return await connection.execute(sql, *args)
         except Exception as exc:
             raise DbUnavailable("bff_private statement failed") from exc
         finally:
+            if owned:
+                await self._release(connection)
+
+    # --- transaction (SA-08) ---------------------------------------------------
+    @asynccontextmanager
+    async def transaction(self):
+        """Async context manager: BEGIN ... COMMIT on one pooled connection.
+
+        While the context is active every statement issued from the *current
+        task* runs on the bound connection, so ``lock_session`` (SELECT ... FOR
+        UPDATE) holds its row lock across awaits — e.g. across the upstream
+        refresh call in :mod:`app.session`. Nested use joins the outer
+        transaction. On any exception the transaction is rolled back
+        best-effort and the error propagates (fail closed).
+        """
+        bound = self._tx_conn.get()
+        if bound is not None:  # nested: join the outer transaction
+            yield bound
+            return
+        connection = await self._acquire()
+        token = self._tx_conn.set(connection)
+        committed = False
+        try:
             try:
-                await self._pool.release(connection)
-            except Exception:  # pragma: no cover
-                pass
+                await connection.execute("begin")
+            except Exception as exc:
+                raise DbUnavailable("bff_private transaction failed to begin") from exc
+            yield connection
+            try:
+                await connection.execute("commit")
+            except Exception as exc:
+                raise DbUnavailable("bff_private transaction failed to commit") from exc
+            committed = True
+        finally:
+            if not committed:
+                try:
+                    await connection.execute("rollback")
+                except Exception:  # pragma: no cover - connection already broken
+                    pass
+            self._tx_conn.reset(token)
+            await self._release(connection)
 
     # --- sessions -----------------------------------------------------------
     async def insert_session(self, row: BffSessionRow) -> None:

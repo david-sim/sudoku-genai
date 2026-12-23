@@ -14,6 +14,12 @@ only — never the token, claims or key material):
 * ``kid`` must resolve to a usable RSA key in the JWKS,
 * ``iss``/``aud``/``role``/``sub`` exact match, ``exp``/``nbf`` honoured,
 * RSA-SHA256 signature must verify over the raw ``header.payload`` bytes.
+
+SA-09 (T-036) adds :func:`verify_provider_id_token` for the Google ``id_token``
+returned by the TLS-trusted Supabase GoTrue exchange: issuer/audience/exp/nbf/
+sub are re-verified server-side (signature only when a JWKS is supplied — no
+live vendor fetch is introduced), and the verified ``sub`` is what the auth
+flow binds the session to.
 """
 
 from __future__ import annotations
@@ -176,6 +182,106 @@ def verify_access_token(
     return VerifiedClaims(
         subject=sub,
         role=str(role),
+        expires_at=int(exp),
+        issued_at=int(iat) if isinstance(iat, (int, float)) else None,
+        email=email if isinstance(email, str) else None,
+        claims=claims,
+    )
+
+
+def _normalise_iss(value: str) -> str:
+    """Issuer comparison that tolerates a trailing slash (§ OIDC guidance)."""
+    trimmed = value.strip()
+    while trimmed.endswith("/"):
+        trimmed = trimmed[:-1]
+    return trimmed
+
+
+def verify_provider_id_token(
+    token: str,
+    *,
+    issuer: str,
+    audience: str,
+    now: int | None = None,
+    leeway_seconds: int = 0,
+    jwks: Iterable[Mapping[str, Any]] | None = None,
+) -> VerifiedClaims:
+    """Re-verify a provider ``id_token`` from the TLS-trusted exchange (SA-09).
+
+    The token arrives ONLY from Supabase GoTrue over HTTPS — never from a
+    browser — so no outbound key fetch is introduced. Still fail-closed on
+    structure and claims:
+
+    * ``alg`` must be RS256,
+    * ``iss`` must equal ``issuer`` (trailing-slash tolerant),
+    * ``aud`` (string or list) must contain ``audience``,
+    * ``exp`` required and honoured (+leeway), ``nbf`` honoured when present,
+    * ``sub`` must be a non-empty, length-bounded string,
+    * a ``nonce`` claim is rejected: this flow never sends one, so its presence
+      means the token was minted for a different flow,
+    * the RSA signature is checked **when** a ``jwks`` is supplied (optional:
+      offline environments may not have provider keys cached).
+
+    ``reason`` strings are machine tokens only — never the token or claims.
+    """
+    header, claims = decode_unverified(token)
+    if header.get("alg") not in ALLOWED_ALGORITHMS:
+        raise TokenVerificationError("unsupported_alg")
+
+    moment = int(now if now is not None else time.time())
+
+    iss = claims.get("iss")
+    if not isinstance(iss, str) or _normalise_iss(iss) != _normalise_iss(issuer):
+        raise TokenVerificationError("issuer_mismatch")
+
+    aud = claims.get("aud")
+    if isinstance(aud, str):
+        aud_ok = aud == audience
+    elif isinstance(aud, list):
+        aud_ok = audience in aud
+    else:
+        aud_ok = False
+    if not aud_ok:
+        raise TokenVerificationError("audience_mismatch")
+
+    if "nonce" in claims:
+        raise TokenVerificationError("unexpected_nonce")
+
+    exp = claims.get("exp")
+    if not isinstance(exp, (int, float)) or moment >= int(exp) + leeway_seconds:
+        raise TokenVerificationError("expired")
+    nbf = claims.get("nbf")
+    if isinstance(nbf, (int, float)) and moment < int(nbf) - leeway_seconds:
+        raise TokenVerificationError("not_yet_valid")
+
+    sub = claims.get("sub")
+    if not isinstance(sub, str) or not sub or len(sub) > 255:
+        raise TokenVerificationError("invalid_subject")
+
+    if jwks is not None:
+        key = _select_key(
+            jwks, header.get("kid") if isinstance(header.get("kid"), str) else None
+        )
+        try:
+            signing_input, signature = token.encode("ascii").rsplit(b".", 1)
+            _rsa_public_key(key).verify(
+                _b64url_decode(signature.decode("ascii")),
+                signing_input,
+                _RS256_PKCS1v15(),
+                hashes.SHA256(),
+            )
+        except InvalidSignature:
+            raise TokenVerificationError("signature_failed") from None
+        except (ValueError, TypeError):
+            raise TokenVerificationError("malformed_signature") from None
+        except TokenVerificationError:
+            raise
+
+    iat = claims.get("iat")
+    email = claims.get("email")
+    return VerifiedClaims(
+        subject=sub,
+        role=str(claims.get("role") or ""),
         expires_at=int(exp),
         issued_at=int(iat) if isinstance(iat, (int, float)) else None,
         email=email if isinstance(email, str) else None,

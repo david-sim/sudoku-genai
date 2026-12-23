@@ -258,10 +258,16 @@ def render(render_raw: str) -> dict:
     return yaml.safe_load(render_raw)
 
 
-def test_render_two_services(render: dict) -> None:
+def test_render_services_and_cron_jobs(render: dict) -> None:
     services = render["services"]
     by_name = {s["name"]: s for s in services}
-    assert set(by_name) == {"sudoku-genai-api", "sudoku-genai"}
+    assert set(by_name) == {
+        "sudoku-genai-api", "sudoku-genai",
+        "sudoku-genai-maintenance-cleanup",
+        "sudoku-genai-maintenance-retry-deletions",
+        "sudoku-genai-maintenance-cleanup-inactive",
+    }
+    assert [s["type"] for s in services if s["type"] == "cron"] == ["cron"] * 3
     api, static = by_name["sudoku-genai-api"], by_name["sudoku-genai"]
     assert api["runtime"] == "python" and api["type"] == "web"
     assert api.get("region") == static.get("region", "frankfurt") == "frankfurt"
@@ -403,3 +409,57 @@ def test_r4_ciphertext_lower_bound(migration_files: dict[str, str]) -> None:
     assert "between 28 and 4096" not in private
     assert private.count("between 31 and 16384") == 2      # access + refresh token
     assert private.count("between 31 and 4096") == 1       # PKCE verifier
+
+
+# --- SA-11 (T-036): retention maintenance must actually run on a schedule ---
+
+
+def test_render_cron_maintenance_contract(render: dict) -> None:
+    api = next(s for s in render["services"] if s["name"] == "sudoku-genai-api")
+    crons = [s for s in render["services"] if s["type"] == "cron"]
+    assert {c["name"] for c in crons} == {
+        "sudoku-genai-maintenance-cleanup",
+        "sudoku-genai-maintenance-retry-deletions",
+        "sudoku-genai-maintenance-cleanup-inactive",
+    }
+    schedules = {
+        "python -m maintenance cleanup": "0 3 * * *",          # daily 03:00 UTC
+        "python -m maintenance retry-deletions": "30 3 * * *",  # daily 03:30 UTC
+        "python -m maintenance cleanup-inactive": "0 4 * * 0",  # Sun 04:00 UTC
+    }
+    secret_keys = {
+        "SUPABASE_ANON_KEY", "SUPABASE_SERVICE_ROLE_KEY",
+        "SUPABASE_DB_PASSWORD", "GOOGLE_CLIENT_ID",
+        "GOOGLE_CLIENT_SECRET", "SESSION_ENCRYPTION_KEY", "IP_HASH_KEY",
+    }
+    for cron in crons:
+        assert cron["command"] in schedules, cron["name"]
+        assert cron["schedule"] == schedules[cron["command"]], cron["name"]
+        assert re.fullmatch(r"[\d*,/ ]+", cron["schedule"]), cron["name"]
+        assert cron["runtime"] == "python"
+        assert cron["region"] == api["region"] == "frankfurt"
+        assert cron["rootDir"] == "api"
+        # SA-06 parity: identical hash-locked install; no test tooling in prod
+        assert cron["buildCommand"] == api["buildCommand"]
+        assert cron["buildCommand"].startswith(
+            "python -m pip install --require-hashes")
+        # the fail-closed loader needs the full environment; secrets are
+        # dashboard-prompted (sync: false), never literal values
+        env = {e["key"]: e for e in cron["envVars"]}
+        assert set(env) == {e["key"] for e in api["envVars"]}
+        for key, entry in env.items():
+            if key in secret_keys:
+                assert entry.get("sync") is False and "value" not in entry, key
+            else:
+                assert "sync" not in entry, key
+        assert env["BFF_DB_USER"]["value"] == "bff_private"  # least privilege
+    assert render.get("databases") == []
+
+
+def test_render_cron_commands_carry_no_secrets(render: dict) -> None:
+    for cron in (s for s in render["services"] if s["type"] == "cron"):
+        cmd = cron["command"]
+        assert cmd.startswith("python -m maintenance "), cmd
+        # commands are fixed module invocations: no inline credentials,
+        # no DSN material, no extra flags
+        assert "://" not in cmd and "@" not in cmd and "--" not in cmd, cmd

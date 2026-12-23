@@ -11,12 +11,19 @@ ARCHITECTURE §5.1 / TECHNICAL_SPEC §16.10.3:
   (AAD) to ``(id_hash, token_type)`` — ciphertext cannot move between rows;
 * the refresh slot is a rotating credential: a rejected refresh revokes the
   whole session (reuse detection) and the client must sign in again;
+* SA-08 (T-036): the refresh decision is made on the row re-read under
+  ``SELECT ... FOR UPDATE`` inside :meth:`AppPrivateDb.transaction` when the
+  driver provides one, so the FOR UPDATE lock survives the awaited upstream
+  call — concurrent requests fence on the rotated token instead of presenting
+  the single-use refresh twice. If a refresh is required but no gateway is
+  wired, resolution FAILS CLOSED (401 ``REAUTH_REQUIRED``): a near-expired
+  stored token is never served;
 * missing / revoked / expired cookie → ``401 REAUTH_REQUIRED`` (§16.4.3).
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Protocol
 
@@ -166,10 +173,11 @@ class SessionService:
             row = replace(row, last_seen_at=now, idle_expires_at=new_idle)
 
         # upstream token refresh (expired or < 60 s remaining) --------------
-        access = self._decrypt(row, id_hash, "access_token", row.access_token_ciphertext)
-        remaining = row.access_token_expires_at - now
-        if remaining.total_seconds() < self._limits.AUTH_REFRESH_SLACK_SECONDS:
-            access = await self._refresh_row(row, id_hash, now) or access
+        remaining = (row.access_token_expires_at - now).total_seconds()
+        if remaining < self._limits.AUTH_REFRESH_SLACK_SECONDS:
+            access = await self._refresh_locked(id_hash)
+        else:
+            access = self._decrypt(row, id_hash, "access_token", row.access_token_ciphertext)
 
         return AuthContext(id_hash, row.user_id, access, row)
 
@@ -181,16 +189,64 @@ class SessionService:
     def _reauth(self, ctx: AuthContext) -> "_ReauthErrorWithCtx":
         return SessionService._ReauthErrorWithCtx(ctx)
 
-    async def _refresh_row(self, row: BffSessionRow, id_hash: str, now: datetime) -> Optional[str]:
-        if self._gateway is None:  # no upstream wired: keep stored token
-            return None
-        refresh = self._decrypt(row, id_hash, "refresh_token", row.refresh_token_ciphertext)
+    async def _refresh_locked(self, id_hash: str) -> str:
+        """Rotate the upstream tokens under the FOR UPDATE row lock (SA-08).
+
+        The real driver exposes ``transaction()``; while it is active every
+        statement on this task joins the same connection, so the row lock held
+        by ``lock_session`` spans the awaited gateway call and the rotation.
+        Re-reads happen under the lock; a peer request that already rotated
+        serves its token (fencing) instead of presenting the single-use
+        refresh twice. Failures inside the lock never fall through to a
+        near-expired token: they raise 401 ``REAUTH_REQUIRED`` (or propagate
+        the upstream ``DbUnavailable``/``ApiError`` as 503).
+        """
+        tx_factory = getattr(self._db, "transaction", None)
+        if tx_factory is None:
+            # Non-locking test seam (FakeDb has no transaction() support).
+            status, access = await self._refresh_under_lock(id_hash)
+        else:
+            async with tx_factory():
+                status, access = await self._refresh_under_lock(id_hash)
+        if status == "reauth":
+            raise ApiError("REAUTH_REQUIRED")
+        return access
+
+    async def _refresh_under_lock(self, id_hash: str) -> tuple[str, str]:
+        """Decision body for :meth:`_refresh_locked`; returns (status, access).
+
+        ``status`` is ``"served"`` (access token usable) or ``"reauth"``. The
+        revocations performed here are plain statements inside the enclosing
+        transaction — they commit on normal exit (reuse detection must survive
+        the 401 that is raised after the context closes).
+        """
+        locked = await self._db.lock_session(id_hash)
+        now = self._clock.now()
+        if locked is None or locked.revoked_at is not None:
+            # revoked concurrently (signout / deletion / reuse detection)
+            return "reauth", ""
+        if now >= locked.idle_expires_at or now >= locked.absolute_expires_at:
+            await self._db.revoke_session(id_hash, at=now, reason="expired")
+            return "reauth", ""
+        remaining = (locked.access_token_expires_at - now).total_seconds()
+        if remaining >= self._limits.AUTH_REFRESH_SLACK_SECONDS:
+            # Fencing: a concurrent request already rotated while we waited
+            # for the row lock — serve the peer's token, skip the upstream.
+            return "served", self._decrypt(
+                locked, id_hash, "access_token", locked.access_token_ciphertext
+            )
+        if self._gateway is None:
+            # SA-08 fail closed: never hand out a near-expired stored token.
+            return "reauth", ""
+        refresh = self._decrypt(
+            locked, id_hash, "refresh_token", locked.refresh_token_ciphertext
+        )
         try:
             tokens = await self._gateway.refresh(refresh)
         except RefreshRejected:
             # rotating-credential reuse / upstream revoke: kill this session (§5.1)
             await self._db.revoke_session(id_hash, at=now, reason="refresh_reuse")
-            raise ApiError("REAUTH_REQUIRED")
+            return "reauth", ""
         await self._db.update_session_tokens(
             id_hash,
             access_ciphertext=self._encrypt(id_hash, "access_token", tokens.access_token),
@@ -199,7 +255,7 @@ class SessionService:
             refresh_ciphertext=self._encrypt(id_hash, "refresh_token", tokens.refresh_token),
             refresh_key_id=self._cipher.current_key_id,
         )
-        return tokens.access_token
+        return "served", tokens.access_token
 
     @staticmethod
     def _context_without_token(row: BffSessionRow, id_hash: str) -> AuthContext:

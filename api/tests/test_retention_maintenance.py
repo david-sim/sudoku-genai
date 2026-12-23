@@ -332,3 +332,88 @@ def test_cli_unexpected_failure_exits_2_without_leaking(monkeypatch, capsys):
     assert "failed: ConnectionError" in captured.err   # class name only
     assert "topsecret" not in captured.err
     assert "topsecret" not in captured.out
+
+
+# ---------------------------------------------------------------------------
+# SA-11 (T-036): DELETE /me starts the vendor removal immediately; a failure
+# defers to the scheduled retry-deletions backstop (profile stays 'deleting',
+# sessions already revoked). The CLI signals unfinished work with exit 1.
+# ---------------------------------------------------------------------------
+
+
+def test_delete_me_removes_vendor_user_and_cascades(bundle):
+    csrf = bundle.login("alice")
+    uid = next(iter(bundle.sb.profiles))
+    assert uid in bundle.sb.users and bundle.db.sessions
+
+    resp = bundle.client.delete("/api/v1/me", headers=bundle.headers(csrf))
+    assert resp.status_code == 202, resp.text
+    assert resp.json()["status"] == "deleting"
+    # auth user removed NOW (not only by cron) — profiles/data cascade with it
+    assert uid not in bundle.sb.users
+    assert uid not in bundle.sb.profiles
+    assert bundle.db.sessions == {}              # every BFF session revoked
+    assert bundle.client.get("/api/v1/me").status_code == 401
+
+
+def test_delete_me_defers_to_retry_deletions_on_vendor_failure(bundle, monkeypatch):
+    from app.errors import ApiError
+
+    csrf = bundle.login("alice")
+    uid = next(iter(bundle.sb.profiles))
+    gateway = bundle.ctx.gateway
+    original = gateway.admin_delete_user
+
+    async def failing_delete(user_id: str) -> None:
+        raise ApiError("DEPENDENCY_UNAVAILABLE")
+
+    monkeypatch.setattr(gateway, "admin_delete_user", failing_delete)
+    resp = bundle.client.delete("/api/v1/me", headers=bundle.headers(csrf))
+    assert resp.status_code == 202, resp.text     # accepted: eventual deletion
+    assert uid in bundle.sb.users                 # still queued, not lost
+    assert bundle.sb.profiles[uid]["status"] == "deleting"
+    assert bundle.db.sessions == {}               # revoked regardless
+
+    # backstop: once past the 600 s grace, the scheduled job finishes the job
+    bundle.clock.advance(601)
+    monkeypatch.setattr(gateway, "admin_delete_user", original)
+    report = arun(run_retry_deletions(bundle.db, gateway, bundle.clock))
+    assert report.retry_deleted == 1
+    assert report.retry_failed == 0
+    assert uid not in bundle.sb.users
+    assert uid not in bundle.sb.profiles
+
+
+def test_cli_retry_deletions_exits_1_when_work_left_behind(monkeypatch, capsys):
+    bundle = build_bundle()
+    unfinished = CleanupReport(retry_deleted=3, retry_failed=2)
+
+    async def fake_retry(db, gateway, clock):
+        return unfinished
+
+    monkeypatch.setattr(cli, "load_config", lambda: bundle.config)
+    monkeypatch.setattr(cli, "AsyncpgAppPrivateDb", lambda url: bundle.db)
+    monkeypatch.setattr(cli, "SupabaseGateway", lambda **kw: bundle.ctx.gateway)
+    monkeypatch.setattr(cli, "run_retry_deletions", fake_retry)
+
+    assert cli.main(["retry-deletions"]) == 1     # scheduler sees the failure
+    out = json.loads(capsys.readouterr().out)
+    assert out["command"] == "retry-deletions"
+    assert out["deletionRetriesFailed"] == 2
+
+
+def test_cli_retry_deletions_exits_0_when_queue_drained(monkeypatch, capsys):
+    bundle = build_bundle()
+    drained = CleanupReport(retry_deleted=3, retry_failed=0)
+
+    async def fake_retry(db, gateway, clock):
+        return drained
+
+    monkeypatch.setattr(cli, "load_config", lambda: bundle.config)
+    monkeypatch.setattr(cli, "AsyncpgAppPrivateDb", lambda url: bundle.db)
+    monkeypatch.setattr(cli, "SupabaseGateway", lambda **kw: bundle.ctx.gateway)
+    monkeypatch.setattr(cli, "run_retry_deletions", fake_retry)
+
+    assert cli.main(["retry-deletions"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["deletionRetriesFailed"] == 0

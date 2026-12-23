@@ -17,7 +17,11 @@ from lib.crypto import aad_for, sha256_hex
 from .db import OauthStateRow
 from .deps import ctx_of, guard_auth_ip
 from .errors import ApiError
-from .jwt_verify import TokenVerificationError, verify_access_token
+from .jwt_verify import (
+    TokenVerificationError,
+    verify_access_token,
+    verify_provider_id_token,
+)
 from .redaction import get_logger, safe_fields
 from .security import (
     OAUTH_STATE_COOKIE_NAME,
@@ -36,6 +40,14 @@ from . import jwt_verify as jwt_mod  # noqa: F401  (kept for monkeypatch seams)
 router = APIRouter(prefix="/api/auth")
 
 AUTH_SUCCESS_REDIRECT = "/"
+
+# SA-09 (T-036): the provider id_token returned by the TLS-trusted GoTrue
+# exchange is re-verified here (issuer/audience/exp/nbf/sub). No live JWKS
+# fetch is introduced — the token only ever travels over HTTPS from the
+# vendor, never from the browser, and the verified ``sub`` must equal the
+# server-side identity ``identity_id`` before any session is issued.
+GOOGLE_ISSUER = "https://accounts.google.com"
+ID_TOKEN_LEEWAY_SECONDS = 30
 
 
 @router.get("/start")
@@ -107,6 +119,43 @@ class _EnvelopeError(Exception):
     def __init__(self, error: ApiError) -> None:
         super().__init__(error.code)
         self.error = error
+
+
+def _log_identity_refusal(reason: str) -> None:
+    """SA-09 refusals log route + machine reason ONLY (sub/user id are
+    FORBIDDEN_LOG_KEYS and must never appear, even hashed, here)."""
+    get_logger().warning(
+        "auth.callback",
+        extra=safe_fields({"route": "auth.callback", "reason": reason}),
+    )
+
+
+async def _read_profile_binding(ctx, user_id: str) -> tuple[str | None, str | None]:
+    """Service-role read-back of ``(profiles.google_sub, profiles.status)``.
+
+    SA-09: after every login the stored binding is re-checked against the
+    server-verified identity; a missing row or a mismatch fails closed. Only
+    the (safe) field values leave this helper; gateway ``ApiError`` becomes an
+    envelope error.
+    """
+    try:
+        rows = await ctx.gateway.admin_select(
+            "profiles",
+            columns="id,google_sub,status",
+            filters={"id": f"eq.{user_id}"},
+            limit=1,
+        )
+    except ApiError as exc:
+        raise _EnvelopeError(exc) from None
+    for row in rows:
+        if isinstance(row, dict):
+            sub = row.get("google_sub")
+            status = row.get("status")
+            return (
+                str(sub) if sub is not None else None,
+                str(status) if status is not None else None,
+            )
+    return None, None
 
 
 async def _verify_and_resolve_user(request, ctx, code: str, state: str) -> str:
@@ -189,6 +238,29 @@ async def _verify_and_resolve_user(request, ctx, code: str, state: str) -> str:
     if not google_sub:
         raise _EnvelopeError(ApiError("AUTH_REQUIRED", detail="IDENTITY"))
 
+    # SA-09: when GoTrue returned the provider id_token, re-verify its claims
+    # (iss/aud/exp/nbf/sub; RS256 header enforced) and require that its ``sub``
+    # is exactly the server-side identity we bind the session to.
+    if tokens.id_token:
+        try:
+            verified = verify_provider_id_token(
+                tokens.id_token,
+                issuer=GOOGLE_ISSUER,
+                audience=ctx.config.google_client_id,
+                now=now_epoch,
+                leeway_seconds=ID_TOKEN_LEEWAY_SECONDS,
+            )
+        except TokenVerificationError:
+            _log_identity_refusal("id_token_rejected")
+            raise _EnvelopeError(
+                ApiError("AUTH_REQUIRED", detail="GOOGLE_SUB")
+            ) from None
+        if verified.subject != google_sub:
+            _log_identity_refusal("id_token_subject_mismatch")
+            raise _EnvelopeError(
+                ApiError("AUTH_REQUIRED", detail="GOOGLE_SUB")
+            ) from None
+
     status = await ctx.db.get_profile_status(user_id)
     if status == "deleting":
         # deletion in progress: refuse re-login, never leak progress
@@ -198,6 +270,19 @@ async def _verify_and_resolve_user(request, ctx, code: str, state: str) -> str:
             await ctx.gateway.upsert_profile(user_id, google_sub, user.get("email"))
         except ApiError as exc:
             raise _EnvelopeError(exc) from None
+        # ``upsert_profile`` swallows a unique-violation 409 (one Google sub
+        # may not attach to two users): read the row back and fail closed.
+        stored_sub, stored_status = await _read_profile_binding(ctx, user_id)
+        if stored_status is None or stored_sub != google_sub:
+            _log_identity_refusal("profile_binding_conflict")
+            raise _EnvelopeError(ApiError("AUTH_REQUIRED", detail="CONFLICT"))
+    else:
+        # SA-09: relinked/mismatched binding — the stored google_sub must be
+        # the identity that just signed in, never a stale or foreign one.
+        stored_sub, _ = await _read_profile_binding(ctx, user_id)
+        if stored_sub is None or stored_sub != google_sub:
+            _log_identity_refusal("profile_binding_mismatch")
+            raise _EnvelopeError(ApiError("AUTH_REQUIRED", detail="SUBJECT"))
 
     request.state.oauth_tokens = tokens
     return user_id

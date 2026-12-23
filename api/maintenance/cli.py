@@ -1,7 +1,10 @@
 """`python -m maintenance <command>` entrypoint (Render scheduled job / manual).
 
-Exit codes: 0 success (report printed), 2 configuration/dependency failure —
-the printed line is always counters only, never PII or connection details.
+Exit codes: 0 success (report printed), 1 the job ran but work is unfinished
+(the report carries failed retries — `deletionRetriesFailed > 0`), 2
+configuration/dependency failure — the printed line is always counters only,
+never PII or connection details. Scheduled via Render Cron Jobs (render.yaml,
+SA-11/T-036) so a non-zero exit surfaces on the Render job history.
 """
 
 from __future__ import annotations
@@ -66,7 +69,9 @@ async def _run(args) -> int:
         await gateway.aclose()
         await db.close()
     print(json.dumps({"command": args.command, **report.as_dict()}, sort_keys=True))
-    return 0
+    # SA-11: deletions that could not be retried must be visible to the
+    # scheduler (non-zero exit), not silently reported as success.
+    return 1 if getattr(report, "retry_failed", 0) > 0 else 0
 
 
 if __name__ == "__main__":  # pragma: no cover

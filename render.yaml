@@ -160,5 +160,156 @@ services:
       # production); byte-parity with this blueprint CSP is test-enforced
       # (api/tests/test_security_headers.py, T-017).
 
+  # ===========================================================================
+  # 3–5) SA-11 (T-036): scheduled retention maintenance — Render Cron Jobs.
+  # REQ-081..REQ-084/REQ-091: the housekeeping purges, the retry-deletions
+  # backstop (account deletion whose vendor call failed, e.g. DELETE /me
+  # deferral) and the 705-day inactivity cleanup MUST actually run on a
+  # schedule. Same hash-locked build as the API (SA-06 parity), same
+  # least-privilege env (no extra vars), counters-only output; the CLI exits
+  # non-zero when work is unfinished so Render job history surfaces it.
+  # Schedules are UTC; staggered so a slow run cannot overlap the next.
+  # No new services/dependencies beyond the platform's own cron capability.
+  # ===========================================================================
+  - type: cron
+    name: sudoku-genai-maintenance-cleanup
+    runtime: python
+    region: frankfurt
+    plan: free                        # matches the API tier (§16.10.5 FT scope)
+    rootDir: api
+    buildCommand: python -m pip install --require-hashes -r requirements.lock
+    schedule: "0 3 * * *"             # daily 03:00 UTC — purge expired housekeeping rows
+    command: python -m maintenance cleanup
+    autoDeployTrigger: off            # deploy policy §16.10.8 parity with the BFF
+    envVars:
+      # identical set to the BFF: load_config() is fail-closed and requires
+      # every var (incl. the OAuth ones) before any job runs.
+      - key: APP_ENV
+        value: production
+      - key: APP_ORIGIN
+        value: https://sudoku-genai.onrender.com
+      - key: SUPABASE_URL
+        value: https://pijsryregejdyjwbzeym.supabase.co
+      - key: SUPABASE_PROJECT_REF
+        value: pijsryregejdyjwbzeym
+      - key: SESSION_ENCRYPTION_KEY_ID
+        value: "1"
+      - key: BFF_DB_HOST
+        value: db.pijsryregejdyjwbzeym.supabase.co
+      - key: BFF_DB_PORT
+        value: "5432"
+      - key: BFF_DB_NAME
+        value: postgres
+      - key: BFF_DB_USER
+        value: bff_private
+      - key: PYTHON_VERSION
+        value: "3.12"
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: SUPABASE_DB_PASSWORD
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: SESSION_ENCRYPTION_KEY
+        sync: false
+      - key: IP_HASH_KEY
+        sync: false
+
+  - type: cron
+    name: sudoku-genai-maintenance-retry-deletions
+    runtime: python
+    region: frankfurt
+    plan: free
+    rootDir: api
+    buildCommand: python -m pip install --require-hashes -r requirements.lock
+    schedule: "30 3 * * *"            # daily 03:30 UTC — retry deferred deletions
+    command: python -m maintenance retry-deletions
+    autoDeployTrigger: off
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: APP_ORIGIN
+        value: https://sudoku-genai.onrender.com
+      - key: SUPABASE_URL
+        value: https://pijsryregejdyjwbzeym.supabase.co
+      - key: SUPABASE_PROJECT_REF
+        value: pijsryregejdyjwbzeym
+      - key: SESSION_ENCRYPTION_KEY_ID
+        value: "1"
+      - key: BFF_DB_HOST
+        value: db.pijsryregejdyjwbzeym.supabase.co
+      - key: BFF_DB_PORT
+        value: "5432"
+      - key: BFF_DB_NAME
+        value: postgres
+      - key: BFF_DB_USER
+        value: bff_private
+      - key: PYTHON_VERSION
+        value: "3.12"
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: SUPABASE_DB_PASSWORD
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: SESSION_ENCRYPTION_KEY
+        sync: false
+      - key: IP_HASH_KEY
+        sync: false
+
+  - type: cron
+    name: sudoku-genai-maintenance-cleanup-inactive
+    runtime: python
+    region: frankfurt
+    plan: free
+    rootDir: api
+    buildCommand: python -m pip install --require-hashes -r requirements.lock
+    schedule: "0 4 * * 0"             # Sundays 04:00 UTC — 705-day inactivity purge
+    command: python -m maintenance cleanup-inactive
+    autoDeployTrigger: off
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: APP_ORIGIN
+        value: https://sudoku-genai.onrender.com
+      - key: SUPABASE_URL
+        value: https://pijsryregejdyjwbzeym.supabase.co
+      - key: SUPABASE_PROJECT_REF
+        value: pijsryregejdyjwbzeym
+      - key: SESSION_ENCRYPTION_KEY_ID
+        value: "1"
+      - key: BFF_DB_HOST
+        value: db.pijsryregejdyjwbzeym.supabase.co
+      - key: BFF_DB_PORT
+        value: "5432"
+      - key: BFF_DB_NAME
+        value: postgres
+      - key: BFF_DB_USER
+        value: bff_private
+      - key: PYTHON_VERSION
+        value: "3.12"
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: SUPABASE_DB_PASSWORD
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: SESSION_ENCRYPTION_KEY
+        sync: false
+      - key: IP_HASH_KEY
+        sync: false
+
 # No Render Postgres: the authoritative datastore is Supabase Postgres (Option C).
 databases: []
