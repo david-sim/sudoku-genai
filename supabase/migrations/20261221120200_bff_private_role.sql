@@ -190,6 +190,28 @@ comment on function app_private.begin_account_deletion(uuid) is
 
 -- Hand both functions to the dedicated owner (postgres remains the default
 -- creator in migrations; ownership transfer pins the definer context).
+--
+-- ADR-10 intermediate remediation (T-044): `ALTER FUNCTION ... OWNER TO` runs a
+-- SET ROLE check — the *executing* migration session must be able to assume the
+-- new owner, or Supabase fails with 42501 `must be able to SET ROLE
+-- "app_private_defowner"`. Before the transfer, make the migration session role
+-- (and postgres) members of app_private_defowner. Guarded by pg_has_role and
+-- wrapped in a no-op exception handler, so it is idempotent and inert on
+-- vanilla Postgres, where the superuser is already implicitly a member of every
+-- role. The defowner stays NOLOGIN; membership here never adds a login path.
+do $ensure_defowner_membership$
+begin
+  if not pg_catalog.pg_has_role(current_user, 'app_private_defowner', 'member') then
+    execute format('grant app_private_defowner to %I', current_user);
+  end if;
+  if not pg_catalog.pg_has_role('postgres', 'app_private_defowner', 'member') then
+    grant app_private_defowner to postgres;
+  end if;
+exception when insufficient_privilege or duplicate_object then
+  null; -- already a member / cannot grant; non-fatal
+end
+$ensure_defowner_membership$;
+
 alter function app_private.get_profile_status(uuid)    owner to app_private_defowner;
 alter function app_private.begin_account_deletion(uuid) owner to app_private_defowner;
 
