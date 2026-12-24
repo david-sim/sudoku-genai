@@ -6,7 +6,8 @@
 -- apply cleanly up/down against an isolated test project — never production").
 -- Restores the pre-T-003 database state: drops RPCs, helpers, policies,
 -- app_private tables/schema, public v2 tables/triggers and finally the
--- bff_private / app_private_defowner roles (roles must go LAST: DROP ROLE fails
+-- bff_private role (and, on pre-A-13 databases only, the legacy
+-- app_private_defowner role) — roles must go LAST: DROP ROLE fails
 -- while grants on still-existing objects reference them). Data loss by design.
 -- Re-running `supabase db reset` applies migrations in order instead.
 -- NOTE: migration 1's `alter default privileges in schema public revoke ...`
@@ -65,7 +66,13 @@ drop function if exists public.app_is_valid_matrix(jsonb, integer);
 drop function if exists public.app_preserves_clues(jsonb, jsonb);
 
 -- 0) roles last ---------------------------------------------------------------
-revoke all on schema public from app_private_defowner;
+-- A-13: migration 3/4 no longer creates the dedicated definer-owner role, so the
+-- unguarded `revoke all on schema public from app_private_defowner` that used to
+-- sit here is gone — against an A-13 database that role does not exist and the
+-- bare revoke aborted the entire revert (ON_ERROR_STOP) before bff_private could
+-- be dropped. The `drop role if exists` below still cleans the legacy role up on
+-- a pre-A-13 database; if that one reports a dependency error there, revoke its
+-- remaining grants by hand first.
 drop role if exists app_private_defowner;
 revoke connect on database postgres from bff_private;
 drop role if exists bff_private;

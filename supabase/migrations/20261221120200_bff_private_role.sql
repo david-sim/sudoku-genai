@@ -19,6 +19,16 @@
 --   The design NEVER substitutes the `postgres`/owner/service-role in BFF app
 --   paths. If Supabase rejects custom login roles over the pooler, the BFF
 --   must stop and report (projection gate §16.10.4) — not fall back.
+--
+-- A-13 (accepted material fallback, T-046): Supabase rejects
+--   `ALTER FUNCTION ... OWNER TO <dedicated definer-owner role>` with 42501
+--   "must be able to SET ROLE" even with the T-044 membership grant, so that
+--   non-login definer-owner role — its grants and its helper policies — is
+--   removed. The two narrow helpers stay SECURITY DEFINER, owned by the
+--   `postgres` role that creates them, with search_path pinned inside the body
+--   (ADR-10) and EXECUTE granted only to bff_private. This applies to the two
+--   helpers ONLY: BFF application queries still never run as postgres or
+--   service_role (they run as bff_private and as the JWT-scoped client roles).
 -- =============================================================================
 
 -- ---------------------------------------------------------------------------
@@ -72,70 +82,31 @@ revoke all on all tables in schema public from bff_private;
 revoke all on all functions in schema public from bff_private;
 
 -- ---------------------------------------------------------------------------
--- 2) Dedicated NON-LOGIN owner role for the two narrow SECURITY DEFINER
---    helpers. It has no login, no bypass, and only the exact privileges the
---    two functions need. bff_private cannot SET ROLE to it (not granted, and
---    NOCREATEROLE role cannot alter roles anyway).
--- ---------------------------------------------------------------------------
-do $defowner$
-begin
-  if not exists (select 1 from pg_catalog.pg_roles where rolname = 'app_private_defowner') then
-    create role app_private_defowner
-      nologin
-      nosuperuser
-      nocreatedb
-      nocreaterole
-      noreplication
-      nobypassrls
-      connection limit 0;
-  end if;
-end
-$defowner$;
-
-grant usage on schema app_private to app_private_defowner;
-grant usage on schema public      to app_private_defowner;   -- to reference public.profiles inside the helpers
--- Table privileges the DEFINER context actually needs (least privilege: only
--- bff_sessions for begin_account_deletion; get_profile_status only reads
--- public.profiles via the defowner policy below).
-grant select, delete on table app_private.bff_sessions to app_private_defowner;
-
-grant select on table public.profiles to app_private_defowner;
-grant update (status, updated_at) on table public.profiles to app_private_defowner;
-grant delete on table app_private.bff_sessions to app_private_defowner;
-
--- RLS on public.profiles is FORCEd, so the helper role needs explicit,
--- tightly-scoped policies (it is not the table owner and has no bypass).
--- These policies exist solely for app_private_defowner; no end-user role can
--- use them. R2: WITH CHECK allows ONLY the transition TO 'deleting' — the
--- deletion flow (app_private.begin_account_deletion) is the sole update this
--- role can ever make; writing 'active' back is impossible here.
-create policy app_helpers_profiles_select
-  on public.profiles for select to app_private_defowner
-  using (true);
-
-create policy app_helpers_profiles_update
-  on public.profiles for update to app_private_defowner
-  using (true)
-  with check (status = 'deleting');
-
--- ---------------------------------------------------------------------------
--- 3) The two narrow SECURITY DEFINER helpers (§16.10.4 point 3) — and ONLY
+-- 2) The two narrow SECURITY DEFINER helpers (§16.10.4 point 3) — and ONLY
 --    these two DEFINER functions exist in app paths. Static SQL, fully
 --    schema-qualified, pinned search_path, no dynamic SQL, no arbitrary
 --    parameters, no user data in/out beyond what is stated here.
+--
+--    Ownership (A-13): both helpers are created by, and left owned by,
+--    `postgres`. There is deliberately no dedicated definer-owner role, no
+--    grants to such a role, no helper policies on public.profiles and no
+--    `ALTER FUNCTION ... OWNER TO` below — Supabase rejects the ownership
+--    transfer with 42501 "must be able to SET ROLE". The security boundary is
+--    therefore the narrow static body, the single uuid parameter, the pinned
+--    path, and EXECUTE granted to bff_private and revoked from everyone else.
 -- ---------------------------------------------------------------------------
 
 -- Reads only the `status` text for one id (used per-request to gate on
 -- profiles.status = 'active'). Returns NULL when no profile exists.
 --
 -- ADR-10 (Supabase deploy fix): NO `set search_path = ''` function attribute.
--- On Supabase, a `SET` proconfig attribute makes the ownership transfer at the
--- bottom of this file fail with `42501 must be able to SET ROLE`, because the
--- role-setting machinery requires the executor to be able to assume the new
--- owner. The path is pinned by the FIRST statement of the body instead
--- (`is_local => true`), which is security-equivalent: every reference below
--- stays fully schema-qualified and nothing in the body is name-resolved
--- through a caller-controlled search_path before the pin lands.
+-- On Supabase a `SET` proconfig on these definer helpers drags in the role-
+-- setting machinery (which demands SET ROLE rights the migration session does
+-- not have), so the attribute itself was a deploy blocker. The path is pinned
+-- by the FIRST statement of the body instead (`is_local => true`), which is
+-- security-equivalent: every reference below stays fully schema-qualified and
+-- nothing in the body is name-resolved through a caller-controlled
+-- search_path before the pin lands.
 create or replace function app_private.get_profile_status(p_user_id uuid)
 returns text
 language sql
@@ -159,9 +130,8 @@ comment on function app_private.get_profile_status(uuid) is
 -- own validated session row (never from client input).
 --
 -- ADR-10: search_path is pinned by the first statement of the block rather
--- than by a `set search_path = ''` attribute, so the ALTER FUNCTION OWNER TO
--- app_private_defowner transfer below works on Supabase (see the note on
--- app_private.get_profile_status).
+-- than by a `set search_path = ''` attribute, which Supabase rejects for these
+-- definer helpers (see the note on app_private.get_profile_status above).
 create or replace function app_private.begin_account_deletion(p_user_id uuid)
 returns integer
 language plpgsql
@@ -188,33 +158,23 @@ $$;
 comment on function app_private.begin_account_deletion(uuid) is
   'Narrow helper: marks profile deleting + revokes all BFF sessions atomically. Supabase Admin API deletes the auth user afterwards (cascade purges owned rows; primary purge immediate on success, ≤30 days via retry per REQ-081). No tombstones/backups (§16.10.6).';
 
--- Hand both functions to the dedicated owner (postgres remains the default
--- creator in migrations; ownership transfer pins the definer context).
+-- A-13: NO `ALTER FUNCTION ... OWNER TO` here — both helpers keep the owner
+-- they are created with (`postgres`). `ALTER FUNCTION ... OWNER TO` runs a
+-- SET ROLE check against the *executing* migration session; on Supabase that
+-- fails with 42501 `must be able to SET ROLE "<new owner>"`, and the T-044
+-- membership grant cannot repair it because a session without CREATEROLE cannot
+-- add itself to the target role. Ownership transfer is out of the design.
 --
--- ADR-10 intermediate remediation (T-044): `ALTER FUNCTION ... OWNER TO` runs a
--- SET ROLE check — the *executing* migration session must be able to assume the
--- new owner, or Supabase fails with 42501 `must be able to SET ROLE
--- "app_private_defowner"`. Before the transfer, make the migration session role
--- (and postgres) members of app_private_defowner. Guarded by pg_has_role and
--- wrapped in a no-op exception handler, so it is idempotent and inert on
--- vanilla Postgres, where the superuser is already implicitly a member of every
--- role. The defowner stays NOLOGIN; membership here never adds a login path.
-do $ensure_defowner_membership$
-begin
-  if not pg_catalog.pg_has_role(current_user, 'app_private_defowner', 'member') then
-    execute format('grant app_private_defowner to %I', current_user);
-  end if;
-  if not pg_catalog.pg_has_role('postgres', 'app_private_defowner', 'member') then
-    grant app_private_defowner to postgres;
-  end if;
-exception when insufficient_privilege or duplicate_object then
-  null; -- already a member / cannot grant; non-fatal
-end
-$ensure_defowner_membership$;
-
-alter function app_private.get_profile_status(uuid)    owner to app_private_defowner;
-alter function app_private.begin_account_deletion(uuid) owner to app_private_defowner;
-
+-- Residual risk to confirm on the linked project (local vanilla Postgres runs
+-- as a superuser `postgres` and cannot reproduce the platform behaviour): if
+-- the platform's `postgres` is a plain, non-BYPASSRLS table owner, the FORCEd
+-- RLS on public.profiles also applies inside these definer bodies, and the
+-- helper's UPDATE/SELECT can be silently filtered to zero rows. Post-deploy
+-- smoke test: call app_private.begin_account_deletion as bff_private and verify
+-- the profile really flips to 'deleting' and get_profile_status returns it. If
+-- RLS filters it, escalate to the architect — the fix is a narrowly-scoped
+-- owner policy, not a role transfer.
+--
 -- EXECUTE strictly to bff_private; nobody else (not even service_role — the
 -- BFF performs these via its own least-privilege connection).
 revoke all on function app_private.get_profile_status(uuid)     from public, anon, authenticated, service_role;

@@ -4,13 +4,16 @@
 -- public/auth access, DDL/role-escalation attempts fail, narrow definer
 -- helpers execute for bff_private only, INVOKER status of public RPCs.
 --
--- ADR-10: the two definer helpers carry NO `set search_path = ''` function
--- attribute any more (that proconfig made `ALTER FUNCTION ... OWNER TO
--- app_private_defowner` fail on Supabase with 42501 "must be able to SET
--- ROLE"). Tests 6a-6c assert the approved replacement shape — owned by
--- app_private_defowner, proconfig IS NULL, and the path pinned by the FIRST
--- body statement — and section 8 is the behavioural guard proving the pinned
--- definer context still works and is still RLS-bound.
+-- A-13 (postgres-owned fallback, supersedes the dedicated-defowner design):
+-- Supabase rejects `ALTER FUNCTION ... OWNER TO <definer-owner role>` with
+-- 42501 "must be able to SET ROLE" even after the T-044 membership grant, so
+-- the dedicated non-login owner role, its grants and its helper policies are
+-- gone and the two helpers stay owned by their creator, `postgres`. Tests
+-- 6a-6c assert that approved shape — SECURITY DEFINER, owned by postgres,
+-- proconfig IS NULL, path pinned by the FIRST body statement — 6d pins the
+-- A-13 cleanup plus the retained FORCE RLS mitigation, and section 8 is the
+-- behavioural guard that the pinned bodies still work (active -> deleting, and
+-- NULL for a missing id).
 -- Runs via `supabase test db`.
 begin;
 create extension if not exists pgtap;
@@ -53,33 +56,6 @@ begin
 end
 $$;
 
--- Same sandbox shape as tests.exec_bff, but in the SECURITY DEFINER *owner*
--- context (app_private_defowner is NOLOGIN; the test superuser may SET ROLE to
--- it, which is enough for RLS to be enforced). Used by the section-8 guard to
--- prove the owner role itself cannot write status = 'active'.
-create or replace function tests.exec_as_defowner(p_sql text)
-returns text language plpgsql as $$
-declare
-  v_state text;
-  v_rec record;
-  v_is_select boolean := pg_catalog.lower(pg_catalog.btrim(p_sql)) like 'select%';
-begin
-  begin
-    set local role app_private_defowner;
-    if v_is_select then
-      execute 'select * from (' || p_sql || ') as _imp' into v_rec;
-    else
-      execute p_sql;
-    end if;
-    reset role;
-    return 'ok';
-  exception when others then
-    get stacked diagnostics v_state = returned_sqlstate;
-    return v_state;  -- subtransaction rollback restores the outer role
-  end;
-end
-$$;
-
 -- Evaluate a scalar expression (as the test superuser) and return it as text,
 -- RESTORING the session search_path afterwards. Required because the ADR-10 pin
 -- is `pg_catalog.set_config('search_path', '', true)` — is_local => true means
@@ -104,7 +80,7 @@ begin
 end
 $$;
 
-select plan(29);
+select plan(32);
 
 -- 1) role attributes -----------------------------------------------------------
 select is(
@@ -149,6 +125,16 @@ select is(tests.exec_bff('create schema sneaky'), '42501',
   'bff_private cannot CREATE SCHEMA');
 select is(tests.exec_bff('set role service_role'), '42501',
   'bff_private cannot SET ROLE to privileged roles');
+-- Membership check pinned in the catalog. This is the assertion that actually
+-- holds in production, where the BFF logs in AS bff_private (session user =
+-- bff_private). Behaviourally it cannot be reproduced by this suite, because
+-- `SET ROLE` is authorized against the *session* user and `supabase test db`
+-- / the local runner both connect as the superuser `postgres`.
+select ok(
+  (select count(*) = 0 from pg_auth_members m
+     join pg_roles r on r.oid = m.member
+    where r.rolname = 'bff_private'),
+  'bff_private has no role memberships (nothing to SET ROLE to as a direct login)');
 select is(tests.exec_bff('grant all on app_private.bff_sessions to public'), '42501',
   'bff_private cannot GRANT (no privilege delegation)');
 
@@ -162,23 +148,40 @@ select is(tests.exec_bff($q$
   select app_private.begin_account_deletion('11111111-1111-4111-8111-111111111111'::uuid)$q$),
   'ok', 'bff_private can execute app_private.begin_account_deletion');
 
+-- 5b) the same boundary pinned in the catalog (not just behaviourally): EXECUTE
+--     belongs to bff_private and to no client role, definer or otherwise.
+select is(
+  (select pg_catalog.has_function_privilege('bff_private', 'app_private.get_profile_status(uuid)', 'execute')
+        and pg_catalog.has_function_privilege('bff_private', 'app_private.begin_account_deletion(uuid)', 'execute')),
+  true, 'bff_private holds EXECUTE on both definer helpers');
+
+select is(
+  (select pg_catalog.has_function_privilege('anon', 'app_private.get_profile_status(uuid)', 'execute')
+       or pg_catalog.has_function_privilege('authenticated', 'app_private.get_profile_status(uuid)', 'execute')
+       or pg_catalog.has_function_privilege('service_role', 'app_private.get_profile_status(uuid)', 'execute')
+       or pg_catalog.has_function_privilege('anon', 'app_private.begin_account_deletion(uuid)', 'execute')
+       or pg_catalog.has_function_privilege('authenticated', 'app_private.begin_account_deletion(uuid)', 'execute')
+       or pg_catalog.has_function_privilege('service_role', 'app_private.begin_account_deletion(uuid)', 'execute')),
+  false, 'no client role (anon/authenticated/service_role) has EXECUTE on the helpers');
+
 select is(
   (select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace
     where n.nspname = 'app_private' and p.prosecdef),
   2::bigint,
   'exactly TWO SECURITY DEFINER functions in app_private (narrow, per §16.10.4)');
 
--- 6) helper attributes (ADR-10): dedicated non-login owner, NO function-level
---    SET attribute, search_path pinned inside the body instead -----------------
--- 6a) both helpers belong to the dedicated owner role.
+-- 6) helper attributes (A-13): owned by the creating superuser role `postgres`,
+--    NO function-level SET attribute, search_path pinned inside the body ------
+-- 6a) both helpers are SECURITY DEFINER functions owned by postgres, i.e. the
+--     dedicated definer-owner role and the ALTER FUNCTION ... OWNER TO transfer
+--     are gone (that transfer is what Supabase rejected with 42501).
 select is(
   (select pg_catalog.string_agg(p.proname, ',' order by p.proname)
      from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-     join pg_roles r on r.oid = p.proowner
     where n.nspname = 'app_private' and p.prosecdef
-      and r.rolname = 'app_private_defowner'),
+      and pg_catalog.pg_get_userbyid(p.proowner) = 'postgres'),
   'begin_account_deletion,get_profile_status',
-  'definer helpers are owned by app_private_defowner (ALTER FUNCTION ... OWNER TO kept)');
+  'definer helpers are SECURITY DEFINER owned by postgres (no owner transfer, per A-13)');
 
 -- 6b) the Supabase 42501 trigger is gone: no SET proconfig on either helper.
 select is(
@@ -209,6 +212,25 @@ select is(
   2::bigint,
   'both definer helpers open with pg_catalog.set_config(''search_path'', '''', true) as their first statement');
 
+-- 6d) A-13 cleanup pinned in the catalog: the dedicated definer-owner role and
+--     its two helper policies must not exist any more, while the table-level
+--     mitigation (FORCE RLS, kept from §16.10) still does.
+select ok(
+  (select not exists(select 1 from pg_roles where rolname = 'app_private_defowner')),
+  'no app_private_defowner role exists (A-13 dropped the dedicated definer owner)');
+
+select ok(
+  (select count(*) = 0 from pg_policies
+    where schemaname = 'public' and tablename = 'profiles'
+      and policyname in ('app_helpers_profiles_select', 'app_helpers_profiles_update')),
+  'no app_helpers_profiles_* policies remain on public.profiles (A-13 cleanup)');
+
+select ok(
+  (select c.relforcerowsecurity
+     from pg_class c join pg_namespace n on n.oid = c.relnamespace
+    where n.nspname = 'public' and c.relname = 'profiles'),
+  'public.profiles still has FORCE ROW LEVEL SECURITY (mitigation retained)');
+
 select is(
   (select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace
     where n.nspname = 'public'
@@ -230,8 +252,9 @@ select ok(
       and p.proname not in ('get_profile_status', 'begin_account_deletion')),
   'no other SECURITY DEFINER functions exist in app_private');
 
--- 8) behavioural guard (ADR-10): the body-pinned definer context really works
---    and the dedicated owner stays RLS-bound ----------------------------------
+-- 8) behavioural guard (A-13): the body-pinned, postgres-owned definer context
+--    really works — begin_account_deletion marks the seeded row 'deleting' and
+--    get_profile_status reads it back -----------------------------------------
 -- Seed one profile in the shape the BFF provisioning uses (test superuser is
 -- the table owner; profiles.id FKs auth.users.id). Gone with the rollback.
 insert into auth.users (id, email)
@@ -243,16 +266,13 @@ insert into public.profiles (id, google_sub, email)
           'helper@example.invalid')
   on conflict (id) do nothing;
 
--- 8a) positive control: the owner context CAN read profiles, so the refusal in
---     8e below can only come from the RLS WITH CHECK guard, not a missing grant.
-select is(tests.exec_as_defowner('select count(*) from public.profiles'), 'ok',
-  'defowner context can SELECT public.profiles (helper policy + column/table grant)');
-
--- 8b/8c/8d) the pinned bodies behave exactly as before the ADR-10 change.
+-- 8a) read path through the pinned body.
 select is(tests.pin_probe(
     $q8$app_private.get_profile_status('33333333-3333-4333-8333-333333333333'::uuid)$q8$),
   'active', 'get_profile_status returns active BEFORE deletion (search_path pinned in body)');
 
+-- 8b/8c) write path: the helper is idempotent, takes only a uuid, and its ONLY
+--         effect on profiles is status -> 'deleting' (REQ-081).
 select is(tests.exec_bff($q$
   select app_private.begin_account_deletion('33333333-3333-4333-8333-333333333333'::uuid)$q$),
   'ok', 'begin_account_deletion runs for bff_private against a real profile row');
@@ -261,23 +281,21 @@ select is(tests.pin_probe(
     $q8$app_private.get_profile_status('33333333-3333-4333-8333-333333333333'::uuid)$q8$),
   'deleting', 'begin_account_deletion set status = deleting (helper is idempotent)');
 
+-- 8d) missing id -> NULL, not an error and not a leaked row.
 select ok(tests.pin_probe(
       $q8$app_private.get_profile_status('99999999-9999-4999-8999-999999999999'::uuid)$q8$) is null,
   'get_profile_status returns NULL for a missing profile id');
 
--- 8e) the defowner may only ever write status = 'deleting': deleting->deleting
---     passes, deleting->active is refused. The owner role is NOBYPASSRLS, is not
---     the table owner and FORCE RLS is on public.profiles, so the R2 WITH CHECK
---     guard still holds inside the pinned definer context.
-select is(tests.exec_as_defowner($q8$
-  update public.profiles set status = 'deleting', updated_at = now()
-   where id = '33333333-3333-4333-8333-333333333333'$q8$),
-  'ok', 'defowner context may write status = deleting (WITH CHECK allows it)');
-
-select is(tests.exec_as_defowner($q8$
-  update public.profiles set status = 'active', updated_at = now()
-   where id = '33333333-3333-4333-8333-333333333333'$q8$),
-  '42501', 'defowner context CANNOT set status = active (RLS WITH CHECK / NOBYPASSRLS)');
+-- Removed with A-13 (do not re-add without an architecture decision): the old
+-- 8a/8e pair ran raw SQL *as the dedicated definer-owner role* to prove the R2
+-- WITH CHECK guard (only -> 'deleting') held inside the definer context. That
+-- role no longer exists, and the helpers now execute in the `postgres` owner
+-- context — a superuser on the local vanilla image, where RLS is bypassed — so
+-- those probes can no longer express the design. What still constrains the
+-- write path: the static helper body (status='deleting' for p_user_id only),
+-- EXECUTE restricted to bff_private, and FORCE RLS on every direct access.
+-- The platform-side behaviour of the postgres-owned definer context is listed
+-- as residual risk in supabase/migrations/20261221120200_bff_private_role.sql.
 
 select * from finish();
 rollback;

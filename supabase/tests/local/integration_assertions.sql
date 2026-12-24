@@ -567,17 +567,43 @@ begin
 end $$;
 
 -- =========================================================================
--- 12. R2 + R4 tightening visible in the live catalog, and the R4 boundary
---     behaviourally enforced (30-byte blob rejected, 31-byte accepted).
+-- 12. A-13 definer-ownership state + R4 tightening visible in the live
+--     catalog, and the R4 boundary behaviourally enforced (30-byte blob
+--     rejected, 31-byte accepted).
 -- =========================================================================
 do $$
-declare w text; n bigint;
+declare n bigint;
 begin
-  select with_check into w from pg_policies
+  -- A-13 (postgres-owned SECURITY DEFINER fallback): migration 3/4 no longer
+  -- creates a dedicated definer-owner role, so it also creates no helper
+  -- policies on public.profiles and runs no ALTER FUNCTION ... OWNER TO. The
+  -- "profile may only move to 'deleting'" guarantee now lives in the static
+  -- helper body (see 5c for the behavioural side) and in the client-role
+  -- denials; this section pins the resulting catalog state.
+  select count(*) into n from pg_policies
    where schemaname = 'public' and tablename = 'profiles'
-     and policyname = 'app_helpers_profiles_update';
-  if w is null or w not like '%''deleting''%' or w like '%''active''%' then
-    raise exception 'ASSERTION FAILED: app_helpers_profiles_update with_check = %', coalesce(w, 'null');
+     and policyname in ('app_helpers_profiles_select', 'app_helpers_profiles_update');
+  if n <> 0 then
+    raise exception 'ASSERTION FAILED: % app_helpers_profiles_* policies still exist (A-13 removed them)', n;
+  end if;
+
+  -- every app_private SECURITY DEFINER helper is owned by postgres (no owner
+  -- transfer happened) and carries no SET proconfig (the Supabase 42501 trigger).
+  select count(*) into n from pg_proc p
+    join pg_namespace nn on nn.oid = p.pronamespace
+    join pg_roles r on r.oid = p.proowner
+   where nn.nspname = 'app_private' and p.prosecdef
+     and r.rolname <> 'postgres';
+  if n <> 0 then
+    raise exception 'ASSERTION FAILED: % app_private definer helpers not owned by postgres', n;
+  end if;
+  select count(*) into n from pg_proc p
+    join pg_namespace nn on nn.oid = p.pronamespace
+    join pg_roles r on r.oid = p.proowner
+   where nn.nspname = 'app_private' and p.prosecdef
+     and r.rolname = 'postgres' and p.proconfig is null;
+  if n <> 2 then
+    raise exception 'ASSERTION FAILED: expected 2 postgres-owned NULL-proconfig definer helpers, found %', n;
   end if;
 
   select count(*) into n from pg_constraint c
@@ -597,7 +623,7 @@ begin
   if n <> 3 then
     raise exception 'ASSERTION FAILED: expected 3 31-byte-bounded ciphertext checks, found %', n;
   end if;
-  raise notice 'ok - 12a R2 helper policy + R4 blob bounds in catalog';
+  raise notice 'ok - 12a A-13 definer ownership (postgres, no helper policies) + R4 blob bounds in catalog';
 end $$;
 
 do $$
