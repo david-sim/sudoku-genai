@@ -16,8 +16,14 @@ Rules encoded here:
 * ``IP_HASH_KEY`` must decode from base64 to exactly 32 bytes (HMAC-SHA256).
 * ``SUPABASE_URL`` / ``APP_ORIGIN`` must be https in production (http only for
   localhost dev).
-* The direct Postgres DSN for the ``bff_private`` role is assembled with
-  ``sslmode=require`` whenever the component vars are used.
+* The direct Postgres DSN for the BFF is assembled with ``sslmode=require``
+  whenever the component vars are used.
+* ADR-11 pooler fallback (T-056, §6.4 deviation): Supavisor rejects custom-role
+  tenant logins, so the DSN authenticates as ``BFF_DB_USER`` (the pooler-
+  recognised ``postgres.<ref>`` account) while ``BFF_DB_ROLE`` (default
+  ``bff_private``) names the least-privilege role that :mod:`app.db`
+  immediately ``SET ROLE``s to on every pooled connection (never ``RESET
+  ROLE``). The login user and the assumed role are separate settings.
 * Secrets never appear in :attr:`Config.__repr__` output or error messages.
 """
 
@@ -77,6 +83,12 @@ LIMITS = Limits()
 # ---------------------------------------------------------------------------
 
 _KEY_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+# ADR-11 (T-056): the role assumed via SET ROLE on every pooled connection.
+# Must be a plain PostgreSQL identifier: letters/digits/_/$, first character a
+# letter or underscore. db.py embeds it (quoted) in `SET ROLE`, so anything
+# else must fail closed at load time.
+DEFAULT_BFF_DB_ROLE = "bff_private"
+PG_ROLE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
 _PLACEHOLDER_MARKERS = (
     "replace-me", "replace_me", "replace-me-", "changeme", "change-me",
     "your-", "your_", "xxxx", "todo", "fixme", "dummy",
@@ -158,7 +170,8 @@ class Config:
     supabase_service_role_key: str = field(repr=False)
     google_client_id: str
     google_client_secret: str = field(repr=False)
-    # direct DB identity (bff_private)
+    # direct DB identity: login user lives in the assembled DSN (BFF_DB_USER),
+    # the least-privilege role assumed on every pooled connection (ADR-11).
     bff_database_url: str = field(repr=False)
     # crypto
     session_key_id: str = ""
@@ -168,6 +181,9 @@ class Config:
     app_origin: str = ""
     port: int = 10000
     environment: str = "development"
+    # role name is configuration, not secret material, but it stays out of the
+    # custom __repr__ below (belt-and-braces for any future repr changes).
+    bff_db_role: str = DEFAULT_BFF_DB_ROLE
 
     def __repr__(self) -> str:  # secrets never appear in repr/logs
         return (
@@ -188,7 +204,7 @@ class Config:
             f"env={self.environment} port={self.port} origin={self.app_origin} "
             f"supabase_host={urlparse(self.supabase_url).netloc} "
             f"encryption_keys={self.cipher_key_ids} current={self.session_key_id} "
-            f"db=sslmode=require/{'bff_private'}"
+            f"db=sslmode=require/{self.bff_db_role}"
         )
 
 
@@ -274,7 +290,13 @@ def load_config(env: dict[str, str] | None = None) -> Config:
 
     ip_hash_key = _require_b64_32(env, "IP_HASH_KEY", problems)
 
-    # --- direct DB DSN (bff_private) ---------------------------------------
+    # --- direct DB DSN + SET ROLE (ADR-11 fallback, T-056) --------------------
+    bff_db_role = (env.get("BFF_DB_ROLE") or "").strip() or DEFAULT_BFF_DB_ROLE
+    if not PG_ROLE_RE.match(bff_db_role):
+        problems.append(
+            "BFF_DB_ROLE: must be a non-empty PostgreSQL identifier "
+            "(letters/digits/_/$, not starting with a digit or $)"
+        )
     bff_database_url: str | None = None
     explicit_dsn = (env.get("BFF_DATABASE_URL") or "").strip()
     db_password = (env.get("SUPABASE_DB_PASSWORD") or "").strip()
@@ -291,6 +313,9 @@ def load_config(env: dict[str, str] | None = None) -> Config:
         if supabase_url is None:
             problems.append("SUPABASE_URL required to assemble BFF_DATABASE_URL")
         else:
+            # Login identity = BFF_DB_USER (render.yaml sets the pooler account
+            # `postgres.<ref>`; the bff_private default remains for direct
+            # self-hosted dev). The assumed role is BFF_DB_ROLE — separate.
             db_user = (env.get("BFF_DB_USER") or "bff_private").strip()
             db_name = (env.get("BFF_DB_NAME") or "postgres").strip()
             db_host = (env.get("BFF_DB_HOST") or "").strip() or _split_host_from_supabase_url(supabase_url)
@@ -302,7 +327,7 @@ def load_config(env: dict[str, str] | None = None) -> Config:
     else:
         problems.append(
             "BFF_DATABASE_URL or SUPABASE_DB_PASSWORD: one is required "
-            "(bff_private direct-Postgres DSN)"
+            "(direct-Postgres DSN: login BFF_DB_USER + SET ROLE BFF_DB_ROLE)"
         )
 
     port_raw = (env.get("PORT") or "10000").strip()
@@ -337,4 +362,5 @@ def load_config(env: dict[str, str] | None = None) -> Config:
         app_origin=app_origin,
         port=port,
         environment=environment,
+        bff_db_role=bff_db_role,
     )

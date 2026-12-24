@@ -247,6 +247,7 @@ def test_env_example_documents_every_required_var() -> None:
         "APP_ORIGIN", "SUPABASE_URL", "SUPABASE_ANON_KEY",
         "SUPABASE_SERVICE_ROLE_KEY", "SUPABASE_DB_PASSWORD",
         "BFF_DB_HOST", "BFF_DB_PORT", "BFF_DB_NAME", "BFF_DB_USER",
+        "BFF_DB_ROLE",
         "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET",
         "SESSION_ENCRYPTION_KEY", "SESSION_ENCRYPTION_KEY_ID",
         "SESSION_ENCRYPTION_OLD_KEYS", "IP_HASH_KEY", "SUPABASE_PROJECT_REF",
@@ -255,6 +256,7 @@ def test_env_example_documents_every_required_var() -> None:
     # loader var-name parity: config.py must read the same names
     cfg_src = (REPO_ROOT / "api" / "lib" / "config.py").read_text(encoding="utf-8")
     for var in ("BFF_DB_HOST", "BFF_DB_PORT", "BFF_DB_USER", "BFF_DB_NAME",
+                "BFF_DB_ROLE",
                 "SESSION_ENCRYPTION_OLD_KEYS", "IP_HASH_KEY"):
         assert var in cfg_src, var
 
@@ -327,7 +329,7 @@ def test_render_secrets_sync_false(render: dict) -> None:
     non_secret_keys = {
         "APP_ENV", "APP_ORIGIN", "SUPABASE_URL", "SUPABASE_PROJECT_REF",
         "SESSION_ENCRYPTION_KEY_ID", "BFF_DB_HOST", "BFF_DB_PORT",
-        "BFF_DB_NAME", "BFF_DB_USER", "PYTHON_VERSION",
+        "BFF_DB_NAME", "BFF_DB_USER", "BFF_DB_ROLE", "PYTHON_VERSION",
     }
     assert set(env) == secret_keys | non_secret_keys  # no silent env drift
     for key in secret_keys:
@@ -465,7 +467,11 @@ def test_render_crons_absent_bff_env_pins(render: dict) -> None:
 
     api = render["services"][0]
     env = {e["key"]: e.get("value") for e in api["envVars"]}
-    assert env["BFF_DB_USER"] == "bff_private"           # least privilege
+    # ADR-11 (T-056): login is the pooler-recognised postgres tenant; the
+    # least-privilege guarantee moved to the immediate SET ROLE of bff_private
+    # on every pooled connection (api/app/db.py pool setup; never RESET ROLE).
+    assert env["BFF_DB_USER"] == "postgres.pijsryregejdyjwbzeym"
+    assert env["BFF_DB_ROLE"] == "bff_private"
     assert env["APP_ENV"] == "production"
     assert env["SESSION_ENCRYPTION_KEY_ID"] == "1"
     assert env["PYTHON_VERSION"] == "3.12"
@@ -485,3 +491,184 @@ def test_render_commands_carry_no_secrets(render: dict) -> None:
             assert "://" not in cmd, (svc["name"], key)
             assert "@" not in cmd, (svc["name"], key)
             assert "password" not in cmd.lower(), (svc["name"], key)
+
+
+# --- ADR-11 pooler fallback (T-056): postgres login + SET ROLE bff_private ------
+#
+# Supavisor rejects custom-role tenant logins, so least privilege is restored
+# in-process: asyncpg's per-acquire pool `setup` callback must run
+# `SET ROLE <bff_db_role>` on EVERY pooled connection (fresh or reused, plain
+# statements and inside transaction()) and the code must NEVER issue
+# `RESET ROLE`. Deterministic: the asyncpg pool is faked; no driver, no DB.
+
+
+class _RoleRecordingConn:
+    """Fake asyncpg connection recording every `execute` statement."""
+
+    def __init__(self) -> None:
+        self.executed: list[str] = []
+
+    async def execute(self, sql: str, *args: object) -> str:
+        self.executed.append(sql)
+        return "SET" if sql.upper().startswith("SET ") else "SELECT 0"
+
+    async def fetch(self, sql: str, *args: object) -> list:
+        self.executed.append(sql)
+        return []
+
+    async def fetchrow(self, sql: str, *args: object):
+        self.executed.append(sql)
+        return None
+
+
+class _Adr11MockPool:
+    """Mimics the asyncpg 0.30 Pool semantics ADR-11 depends on: the pool-level
+    `setup` coroutine runs on EVERY acquire() before the connection (new or
+    reused) is handed to the caller; release() does not re-run it."""
+
+    def __init__(self, pool_kwargs: dict) -> None:
+        self.kwargs = pool_kwargs
+        self.acquired: list[_RoleRecordingConn] = []
+
+    async def acquire(self) -> _RoleRecordingConn:
+        conn = _RoleRecordingConn()
+        self.acquired.append(conn)
+        setup = self.kwargs.get("setup")
+        assert callable(setup), "T-056: pool must be created with a setup callback"
+        await setup(conn)  # raises AssertionError inside if setup is broken
+        return conn
+
+    async def release(self, connection: _RoleRecordingConn) -> None:
+        return None
+
+    async def close(self) -> None:
+        return None
+
+
+def _build_adr11_db(**ctor_kwargs):
+    from app.db import AsyncpgAppPrivateDb
+
+    pools: list[_Adr11MockPool] = []
+
+    async def _pool_factory(**kwargs):
+        pool = _Adr11MockPool(kwargs)
+        pools.append(pool)
+        return pool
+
+    db = AsyncpgAppPrivateDb(
+        "postgresql://postgres.pijsryregejdyjwbzeym:pw"
+        "@db.example:5432/postgres?sslmode=require",
+        pool_factory=_pool_factory,
+        **ctor_kwargs,
+    )
+    return db, pools
+
+
+def test_pool_setup_sets_bff_private_on_every_connection() -> None:
+    import asyncio
+
+    db, pools = _build_adr11_db(role="bff_private")
+
+    async def drive():
+        await db.get_session("somehash")
+        await db.count_session_rows()
+        await db.close()
+
+    asyncio.run(drive())
+
+    assert len(pools) == 1
+    pool = pools[0]
+    kwargs = pool.kwargs
+    assert kwargs["min_size"] == 1 and kwargs["max_size"] == 5
+    assert kwargs["ssl"] == "require"
+    assert "sslmode=" not in kwargs["dsn"]          # consumed into ssl kwarg
+    assert kwargs["dsn"].startswith("postgresql://postgres.")  # login is BFF_DB_USER
+    assert len(pool.acquired) == 2                  # one connection per acquire
+    for conn in pool.acquired:
+        assert conn.executed[0] == 'SET ROLE "bff_private"', conn.executed
+    all_sql = " ; ".join(s for c in pool.acquired for s in c.executed).lower()
+    assert "reset role" not in all_sql
+
+
+def test_transaction_connection_reestablishes_role_before_begin() -> None:
+    """SA-08 path: a connection newly acquired inside transaction() is fenced
+    by setup() BEFORE `begin`, and joins it for inner statements."""
+    import asyncio
+
+    db, pools = _build_adr11_db(role="bff_private")
+
+    async def drive():
+        async with db.transaction():
+            await db.get_session("somehash")     # bound conn: no second acquire
+        await db.close()
+
+    asyncio.run(drive())
+
+    assert len(pools[0].acquired) == 1
+    conn = pools[0].acquired[0]
+    assert conn.executed[0] == 'SET ROLE "bff_private"'
+    assert conn.executed[1] == "begin"            # role is live before the tx
+    assert "commit" in conn.executed
+    assert not [s for s in conn.executed if "reset" in s.lower()]
+
+
+def test_db_role_falls_back_to_env_then_default(monkeypatch) -> None:
+    import asyncio
+
+    monkeypatch.delenv("BFF_DB_ROLE", raising=False)
+    db, pools = _build_adr11_db()                 # no explicit role arg
+
+    async def drive():
+        await db.get_session("h")
+        await db.close()
+
+    asyncio.run(drive())
+    assert pools[0].acquired[0].executed[0] == 'SET ROLE "bff_private"'
+
+    monkeypatch.setenv("BFF_DB_ROLE", "bff_operator")
+    db2, pools2 = _build_adr11_db()
+
+    async def drive2():
+        await db2.get_session("h")
+        await db2.close()
+
+    asyncio.run(drive2())
+    assert pools2[0].acquired[0].executed[0] == 'SET ROLE "bff_operator"'
+
+
+@pytest.mark.parametrize(
+    "bad", ["bff private", "2bad", 'q"uote', "$lead", "semi;colon", "-dashed"]
+)
+def test_invalid_db_role_fails_closed(bad: str) -> None:
+    from app.db import AsyncpgAppPrivateDb, DbUnavailable
+
+    with pytest.raises(DbUnavailable):
+        AsyncpgAppPrivateDb("postgresql://u@h/db", role=bad)
+
+
+def test_config_bff_db_role_default_override_and_validation(
+    valid_env: dict[str, str],
+) -> None:
+    from lib.config import ConfigError, load_config
+
+    cfg = load_config(dict(valid_env))
+    assert cfg.bff_db_role == "bff_private"       # documented default
+    assert "bff_private" not in repr(cfg)         # repr-safe/redacted
+
+    env = dict(
+        valid_env,
+        BFF_DB_USER="postgres.pijsryregejdyjwbzeym",
+        BFF_DB_ROLE="bff_operator",
+    )
+    cfg = load_config(env)
+    assert cfg.bff_db_role == "bff_operator"
+    # ADR-11: the DSN user stays BFF_DB_USER; the role is a separate setting.
+    assert cfg.bff_database_url.startswith("postgresql://postgres.pijsryregejdyjwbzeym:")
+    assert "bff_operator" not in cfg.bff_database_url
+    assert "bff_operator" not in repr(cfg)
+
+    assert load_config(dict(valid_env, BFF_DB_ROLE="")).bff_db_role == "bff_private"
+    for bad in ("2bad", "two words", 'q"uote'):
+        with pytest.raises(ConfigError) as excinfo:
+            load_config(dict(valid_env, BFF_DB_ROLE=bad))
+        assert "BFF_DB_ROLE" in str(excinfo.value)

@@ -67,6 +67,21 @@
 # NO SECRETS live in this file: secret vars use `sync: false` (prompted in the
 #   Render dashboard at blueprint creation; stored only server-side). Values
 #   like the Supabase project URL below are non-secret vendor facts.
+#
+# ADR-11 POOLER FALLBACK (T-056 — approved §6.4 deviation): Supavisor rejects
+#   custom-role tenants as login identities (`bff_private.<ref>` fails with
+#   ENOTFOUND "tenant/user not found"), so the BFF authenticates as
+#   `postgres.<ref>` (BFF_DB_USER below; SUPABASE_DB_PASSWORD is therefore the
+#   POSTGRES role password — a HIGH-VALUE secret, rotated out-of-band like the
+#   other sync:false values) and api/app/db.py immediately assumes the least-
+#   privilege role via asyncpg's per-acquire pool `setup` callback: every
+#   pooled connection runs `SET ROLE bff_private` (BFF_DB_ROLE, non-secret)
+#   BEFORE any statement or transaction begins. The app NEVER issues
+#   RESET ROLE, so a pooled session never executes as postgres while pooled; a
+#   refused SET ROLE fails the acquire closed (503). Operator prerequisite: the
+#   login must be able to assume the role — run `GRANT bff_private TO postgres;`
+#   out-of-band (same channel as the password); pooler session mode (5432) is
+#   required because SET ROLE is session state.
 # =============================================================================
 
 services:
@@ -106,7 +121,13 @@ services:
       - key: BFF_DB_NAME
         value: postgres
       - key: BFF_DB_USER
-        value: bff_private            # least-privilege role (migration 3); NEVER postgres/service roles
+        value: postgres.pijsryregejdyjwbzeym  # ADR-11 login identity: Supavisor
+        #   rejects custom-role tenants, so only postgres.<ref> is recognized
+        #   (live finding T-056). NOT the app's working identity — see below.
+      - key: BFF_DB_ROLE
+        value: bff_private            # least-privilege role (migration 3) assumed
+        #   via SET ROLE on EVERY pooled connection before use (api/app/db.py,
+        #   ADR-11). Non-secret. NEVER RESET ROLE.
       - key: PYTHON_VERSION
         value: "3.12"
       # --- SPA serving needs NO extra env: api/app/static.py resolves
@@ -117,8 +138,10 @@ services:
         sync: false
       - key: SUPABASE_SERVICE_ROLE_KEY  # secret key — narrow Auth Admin only (ADR/§6.4)
         sync: false
-      - key: SUPABASE_DB_PASSWORD     # bff_private role password (operator-generated out-of-band)
-        sync: false
+      - key: SUPABASE_DB_PASSWORD     # POSTGRES role password (ADR-11 T-056: the
+        sync: false                   # pooler login identity; HIGH-VALUE secret — the
+                                      # app immediately SET ROLEs to bff_private;
+                                      # operator-generated out-of-band)
       - key: GOOGLE_CLIENT_ID         # Google OAuth web client (server env only)
         sync: false
       - key: GOOGLE_CLIENT_SECRET

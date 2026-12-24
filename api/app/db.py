@@ -18,6 +18,17 @@ Design rules:
 * :meth:`AsyncpgAppPrivateDb.transaction` binds ONE pooled connection to the
   current task so a ``SELECT ... FOR UPDATE`` row lock survives across awaits
   (SA-08, T-036); statements issued inside the context join it automatically.
+* ADR-11 pooler fallback (T-056, §6.4 deviation): Supavisor rejects custom-role
+  tenant logins, so the pool authenticates as ``BFF_DB_USER`` (the pooler-
+  recognised ``postgres.<ref>`` account) and asyncpg's pool-level ``setup``
+  callback — which runs on EVERY ``Pool.acquire()`` (asyncpg ≥ 0.12), for new
+  *and* reused connections, before the connection (and therefore a
+  :meth:`transaction`) is handed out — immediately issues
+  ``SET ROLE <BFF_DB_ROLE>`` (default ``bff_private``). ``RESET ROLE`` is
+  NEVER issued: a pooled session must not fall back to the login identity
+  while it stays in the pool. If the server refuses the ``SET ROLE`` (e.g.
+  ``GRANT bff_private TO postgres`` was never run), the acquire fails and
+  the BFF degrades to 503 — it never executes as ``postgres``.
 * An in-memory implementation of the same protocol lives in
   ``api/tests/support/fake_db.py`` (test seam; the SQL contract tests in
   ``supabase/tests`` remain the behavioural proof for the real database).
@@ -26,10 +37,13 @@ Design rules:
 from __future__ import annotations
 
 import contextvars
+import os
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Optional, Protocol
+
+from lib.config import DEFAULT_BFF_DB_ROLE, PG_ROLE_RE
 
 SCHEMA = "app_private"
 
@@ -367,14 +381,47 @@ def _row_to_session(values: dict[str, Any]) -> BffSessionRow:
     )
 
 
-class AsyncpgAppPrivateDb:
-    """Production implementation over a lazily-created ``asyncpg`` pool."""
+def _resolve_db_role(role: str | None) -> str:
+    """ADR-11 (T-056): role the pool assumes on every connection, fail-closed.
 
-    def __init__(self, dsn: str, *, pool_factory: Any | None = None) -> None:
+    Priority: explicit constructor argument (e.g. ``Config.bff_db_role``) →
+    ``BFF_DB_ROLE`` env → ``bff_private``. Call sites that predate the Config
+    field (``app.main.create_app``, the maintenance CLI) pass only the DSN, so
+    the env fallback keeps them on the exact value the fail-closed config
+    loader validated. An invalid name raises :class:`DbUnavailable` — the
+    BFF refuses to serve rather than skip the ``SET ROLE``.
+    """
+    candidate = (
+        role or os.environ.get("BFF_DB_ROLE") or DEFAULT_BFF_DB_ROLE
+    ).strip()
+    if not PG_ROLE_RE.match(candidate):
+        raise DbUnavailable("bff_private database role name is invalid")
+    return candidate
+
+
+class AsyncpgAppPrivateDb:
+    """Production implementation over a lazily-created ``asyncpg`` pool.
+
+    ``role`` (ADR-11, T-056) is the least-privilege role assumed via
+    ``SET ROLE`` on every pooled connection; resolved once at construction:
+    explicit argument → ``BFF_DB_ROLE`` env → ``bff_private``.
+    """
+
+    def __init__(
+        self,
+        dsn: str,
+        *,
+        pool_factory: Any | None = None,
+        role: str | None = None,
+    ) -> None:
         self._dsn = dsn
         self._pool: Any | None = None
         self._pool_factory = pool_factory
         self._lock_any = False
+        self._role = _resolve_db_role(role)
+        # PG_ROLE_RE guarantees a plain identifier; double quotes keep it
+        # case-sensitive and inert (``"`` cannot appear in the name).
+        self._set_role_sql = f'SET ROLE "{self._role}"'
         # Connection bound to the current task by ``transaction()`` (SA-08).
         # ContextVar (not an attribute) so concurrent tasks never share state.
         self._tx_conn: contextvars.ContextVar[Optional[Any]] = contextvars.ContextVar(
@@ -389,11 +436,21 @@ class AsyncpgAppPrivateDb:
         except Exception as exc:  # connection/timeout
             raise DbUnavailable("bff_private connection unavailable") from exc
 
-    async def _create_pool(self):
-        if self._pool_factory is not None:
-            return await self._pool_factory()
-        import asyncpg  # lazy: keeps the module importable without the driver
+    async def _setup_connection(self, connection: Any) -> None:
+        """asyncpg pool ``setup``: ADR-11 least-privilege fence (T-056).
 
+        asyncpg runs this on EVERY connection before ``Pool.acquire()``
+        returns it — freshly created or reused — so the pooled session always
+        executes as ``bff_private``, never as the ``postgres`` login identity.
+        This also covers the SA-08 ``transaction()`` path (it acquires through
+        the pool) and any asyncpg-side session reset on release. There is no
+        counterpart that hands the role back: ``RESET ROLE`` must never be
+        issued while the connection stays poolable.
+        """
+        await connection.execute(self._set_role_sql)
+
+    def _pool_kwargs(self) -> dict[str, Any]:
+        """Exact kwargs handed to ``asyncpg.create_pool`` (test seam parity)."""
         dsn = self._dsn
         sslmode = "require"
         if "?" in dsn:
@@ -405,9 +462,24 @@ class AsyncpgAppPrivateDb:
                 elif pair:
                     keep.append(pair)
             dsn = base + ("?" + "&".join(keep) if keep else "")
-        return await asyncpg.create_pool(
-            dsn, min_size=1, max_size=5, ssl=sslmode or "require"
-        )
+        return {
+            "dsn": dsn,
+            "min_size": 1,
+            "max_size": 5,
+            "ssl": sslmode or "require",
+            # runs on every acquire — see _setup_connection (ADR-11).
+            "setup": self._setup_connection,
+        }
+
+    async def _create_pool(self):
+        pool_kwargs = self._pool_kwargs()
+        if self._pool_factory is not None:
+            # Test seam: receives the exact kwargs production would pass to
+            # asyncpg.create_pool, so the setup callback is assertable.
+            return await self._pool_factory(**pool_kwargs)
+        import asyncpg  # lazy: keeps the module importable without the driver
+
+        return await asyncpg.create_pool(**pool_kwargs)
 
     async def _connection(self) -> tuple[Any, bool]:
         """(connection, owned) — inside ``transaction()`` the bound one joins."""
@@ -464,6 +536,12 @@ class AsyncpgAppPrivateDb:
         refresh call in :mod:`app.session`. Nested use joins the outer
         transaction. On any exception the transaction is rolled back
         best-effort and the error propagates (fail closed).
+
+        ADR-11 (T-056): when the connection is newly acquired here, the pool's
+        ``setup`` callback has already run ``SET ROLE <bff_db_role>`` before
+        ``Pool.acquire()`` returned it, so ``begin`` executes as the least-
+        privilege role, never as the pooler login identity. Nested transactions
+        join the already-fenced bound connection.
         """
         bound = self._tx_conn.get()
         if bound is not None:  # nested: join the outer transaction
