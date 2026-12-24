@@ -13,9 +13,27 @@
 #   regions oregon|ohio|virginia|frankfurt|singapore;
 #   static routes `rewrite` destinations may be full public URLs; Render
 #   Blueprints do NOT support ${...} value interpolation, so the BFF URL in the
-#   rewrite destination is the literal service subdomain — CONFIRM the actual
-#   `*.onrender.com` host at first blueprint apply (T-028) and keep it in sync
-#   with APP_ORIGIN below.
+#   rewrite destination is the literal service subdomain — the actual hosts are
+#   now confirmed (T-050, see DEPLOYED HOSTS below) and kept in sync with the
+#   APP_ORIGIN of the BFF.
+#
+# DEPLOYED HOSTS (actual *.onrender.com hosts, confirmed at blueprint apply in
+#   T-050 — keep these in sync with the service blocks further down):
+#     static site (service `name: sudoku-genai`)     → https://sudoku-genai-nl7w.onrender.com
+#       This is the single public origin; it is the value of the BFF's
+#       APP_ORIGIN below (REQ-021 / REQ-040 same-origin invariant).
+#     BFF / FastAPI (service `name: sudoku-genai-api`) → https://sudoku-genai.onrender.com
+#       This is the /api/* rewrite destination of the static site below.
+#
+#   SERVICE-NAME DISCREPANCY (why the hosts do NOT mirror the `name:` fields):
+#   Render assigned the plain `sudoku-genai` subdomain to the BFF even though
+#   render.yaml names that service `sudoku-genai-api`, and instead appended a
+#   random `-nl7w` suffix to the static service `sudoku-genai`. Consequently the
+#   BFF is reachable at sudoku-genai.onrender.com (NOT sudoku-genai-api.onrender.com)
+#   and the static site at sudoku-genai-nl7w.onrender.com (NOT sudoku-genai.onrender.com).
+#   Do NOT rename the `name:` fields — Render treats them as the identity key for
+#   existing resources, so renaming would orphan the already-deployed services;
+#   the URLs above are the authoritative reachable hosts.
 #
 # SA-11 SCHEDULING DEFERRED (user decision, T-048 follow-up 2026-12-24): the
 #   three maintenance jobs (cleanup / retry-deletions / cleanup-inactive;
@@ -65,7 +83,7 @@ services:
       - key: APP_ENV
         value: production               # config loader fail-closed rules tighten (https origins)
       - key: APP_ORIGIN
-        value: https://sudoku-genai.onrender.com   # final single public origin (set custom domain before auth enablement)
+        value: https://sudoku-genai-nl7w.onrender.com   # actual deployed static origin (T-050); set custom domain before auth enablement
       - key: SUPABASE_URL
         value: https://pijsryregejdyjwbzeym.supabase.co   # non-secret vendor fact
       - key: SUPABASE_PROJECT_REF
@@ -125,7 +143,7 @@ services:
       # itself (TECHNICAL_SPEC §16.10.2.2; evidence recorded in T-027/T-028).
       - type: rewrite
         source: /api/*
-        destination: https://sudoku-genai-api.onrender.com/api/*   # literal: blueprints have no interpolation; confirm host at apply (T-028)
+        destination: https://sudoku-genai.onrender.com/api/*   # actual deployed BFF host (confirmed T-050); literal — blueprints have no interpolation
       # SPA fallback (client-side routing). Static-site rules do not apply when
       # a real file exists, so hashed assets win over this rule.
       - type: rewrite
