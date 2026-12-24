@@ -82,6 +82,14 @@
 #   login must be able to assume the role — run `GRANT bff_private TO postgres;`
 #   out-of-band (same channel as the password); pooler session mode (5432) is
 #   required because SET ROLE is session state.
+#
+# NETWORKING FIX (T-058): BFF_DB_HOST changed from the direct host
+#   db.pijsryregejdyjwbzeym.supabase.co to the IPv4 SESSION pooler
+#   aws-0-eu-west-1.pooler.supabase.com. The direct db.<ref> endpoint is
+#   IPv6-only and Render has no IPv6 egress, so the BFF could never reach the
+#   database from there. BFF_DB_USER (postgres.<ref>), BFF_DB_ROLE
+#   (bff_private) and port 5432 (session mode, required by ADR-11 SET ROLE)
+#   are UNCHANGED.
 # =============================================================================
 
 services:
@@ -115,7 +123,10 @@ services:
       - key: SESSION_ENCRYPTION_KEY_ID
         value: "1"
       - key: BFF_DB_HOST
-        value: db.pijsryregejdyjwbzeym.supabase.co  # direct (session) connection host
+        value: aws-0-eu-west-1.pooler.supabase.com  # IPv4 session pooler (Supavisor,
+        #   eu-west-1). T-058: replaces the IPv6-only direct host
+        #   db.<ref>.supabase.co, unreachable from Render (no IPv6 egress).
+        #   Session mode on 5432 — required for ADR-11 SET ROLE.
       - key: BFF_DB_PORT
         value: "5432"
       - key: BFF_DB_NAME
