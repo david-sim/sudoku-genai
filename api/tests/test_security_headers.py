@@ -1,30 +1,34 @@
-"""REQ-021/REQ-083 (T-017): CSP & security headers and cache-policy enforcement.
+"""REQ-021/REQ-083 (T-017, updated T-053): CSP & security headers and cache policy.
 
-Covers both delivery surfaces of the approved §6.5 policy:
-
-* BFF (FastAPI middleware) — every /api/* response (success, redirect, error)
-  carries the exact approved CSP, nosniff, X-Frame-Options, Permissions-Policy,
-  COOP/CORP same-origin, no-store/Pragma no-cache; HSTS only in production;
-  no CORS headers anywhere; OAuth start/callback redirect routes keep the
-  policy and the SPA return route intact.
-* Static origin (render.yaml blueprint) — approved header set for SPA/HTML and
-  fingerprinted assets, byte-identical CSP to the BFF constant, correct cache
-  classes (index.html no-cache, /assets/* immutable), no CORS rules, no unsafe
-  tokens or wildcards.
+Single-service reality (T-052/T-053): the FastAPI app is the ONE delivery
+surface. Every response — /api/* JSON/redirects and the mounted SPA
+(documents, shell fallback, hashed assets) — carries the exact approved §6.5
+CSP, nosniff, X-Frame-Options, Permissions-Policy, COOP/CORP same-origin,
+with the cache-class split applied by path in `api_guard`:
+/api/* strict no-store + Pragma (unchanged), SPA documents no-cache, and
+/assets/* one-year immutable (Pragma dropped, per the design constants below).
+HSTS only in production; no CORS headers anywhere; no second service, no
+rewrite routes and no CDN header rules exist in render.yaml anymore — the app
+owns the policy, and `test_spa_serving.py` proves it on real SPA responses.
 
 Deterministic; no network/DB/external calls (fakes from support.app_factory).
 """
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import pytest
 import yaml
 
-from app.security import API_SECURITY_HEADERS, CSP_POLICY, HSTS_VALUE
+from app.security import (
+    API_SECURITY_HEADERS,
+    CSP_POLICY,
+    HSTS_VALUE,
+    SPA_ASSET_CACHE_CONTROL,
+    SPA_DOC_CACHE_CONTROL,
+)
 from lib.config import LIMITS
 from support.app_factory import APP_ORIGIN, build_bundle
 
@@ -60,12 +64,6 @@ def render_raw() -> str:
 @pytest.fixture(scope="module")
 def render(render_raw: str) -> dict:
     return yaml.safe_load(render_raw)
-
-
-@pytest.fixture(scope="module")
-def static_headers(render: dict) -> dict[str, str]:
-    static = next(s for s in render["services"] if s["name"] == "sudoku-genai")
-    return {h["name"]: h["value"] for h in static["headers"]}
 
 
 # ---------------------------------------------------------------------------
@@ -217,8 +215,8 @@ def test_oauth_start_and_callback_keep_policy_and_return_route(bundle):
     )
     assert cb.status_code == 303
     _assert_full_policy(cb)
-    # return route back to the SPA document (served with the §6.5 headers by the
-    # static origin; the BFF CSP on a 303 never blocks a navigation)
+    # return route back to the SPA document (same origin since T-053; the 303's
+    # own §6.5 headers never block a navigation)
     assert cb.headers["location"] == f"{APP_ORIGIN}/"
     cookies = ";".join(cb.headers.get_list("set-cookie"))
     assert "__Host-session=" in cookies  # cookie flow untouched by header work
@@ -284,49 +282,62 @@ def test_no_cors_middleware_wired():
 
 
 # ---------------------------------------------------------------------------
-# Static origin (render.yaml blueprint): SPA/HTML + asset cache classes
+# Single-service blueprint (render.yaml): one app-owned surface, cache classes
 # ---------------------------------------------------------------------------
 
 
-def test_render_blueprint_matches_approved_policy(static_headers):
-    assert static_headers["Content-Security-Policy"] == APPROVED_CSP
-    assert static_headers["X-Content-Type-Options"] == "nosniff"
-    assert static_headers["Referrer-Policy"] == DOC_REFERRER_BASELINE
-    assert static_headers["Permissions-Policy"] == APPROVED_PERMISSIONS
-    assert static_headers["Cross-Origin-Opener-Policy"] == "same-origin"
-    assert static_headers["Cross-Origin-Resource-Policy"] == "same-origin"
-    assert static_headers["Strict-Transport-Security"].strip() == HSTS_VALUE
-    assert static_headers["X-Frame-Options"] == "DENY"
+def test_render_blueprint_is_single_web_service(render: dict):
+    """No static service, no routes, no CDN header rules (SA-13 resolution)."""
+    services = render["services"]
+    assert [s["name"] for s in services] == ["sudoku-genai-api"]
+    api = services[0]
+    assert api["type"] == "web" and api["runtime"] == "python"
+    assert api["region"] == "frankfurt"
+    assert api["autoDeployTrigger"] == "off"
+    for retired in ("routes", "headers", "staticPublishPath", "rootDir"):
+        assert retired not in api, f"{retired}: single-service blueprint owns none"
+    assert not [s for s in services if s.get("runtime") == "static"]
+    assert not [s for s in services if s.get("type") == "cron"]
+    assert render.get("databases") == []
 
 
-def test_render_bff_and_blueprint_csp_are_identical(static_headers):
-    """SPA and API serve the same approved CSP — no silent divergence."""
-    assert static_headers["Content-Security-Policy"] == CSP_POLICY
+def test_render_app_origin_is_the_single_origin(render: dict):
+    api = next(s for s in render["services"] if s["name"] == "sudoku-genai-api")
+    env = {e["key"]: e.get("value") for e in api["envVars"]}
+    assert env["APP_ORIGIN"] == "https://sudoku-genai.onrender.com"
+    # the deployed BFF host IS the origin: SPA + /api from one place, so no
+    # rewrite proxy can diverge Host/Origin (SA-13).
+    assert "sudoku-genai-nl7w" not in env["APP_ORIGIN"]
 
 
-def test_render_blueprint_csp_has_no_forbidden_tokens(render: dict):
-    static = next(s for s in render["services"] if s["name"] == "sudoku-genai")
-    csp_rules = [h for h in static["headers"]
-                 if h["name"] == "Content-Security-Policy"]
-    assert csp_rules, "static service must set CSP"
-    for rule in csp_rules:
-        assert rule["path"] == "/*", "SPA fallback (/index.html rewrite) must be covered"
-        value = rule["value"]
-        assert "unsafe-inline" not in value and "unsafe-eval" not in value
-        for _, sources in ((p.split()[:1], p.split()[1:])
-                           for p in value.split(";") if p.split()):
-            assert "*" not in sources
-            assert not any(re.search(r"https?://|blob:", s) for s in sources)
+def test_render_bff_csp_remains_the_single_approved_string():
+    """SPA and API share ONE CSP — now enforced in one place (app.security).
+
+    The retired blueprint carried a byte-identical static rule; with the app
+    serving every response, the constant is the only source and test_spa_
+    serving proves it lands on HTML/asset responses. No unsafe tokens, no
+    wildcards, no external origins in the constant itself.
+    """
+    assert CSP_POLICY == APPROVED_CSP
+    d = parse_csp(CSP_POLICY)
+    assert "unsafe-inline" not in CSP_POLICY and "unsafe-eval" not in CSP_POLICY
+    for name, sources in d.items():
+        assert "*" not in sources, name
+        assert not any(
+            s.startswith(("http://", "https://", "blob:", "filesystem:"))
+            for s in sources.split()
+        ), name
 
 
-def test_render_cache_classes(render: dict):
-    static = next(s for s in render["services"] if s["name"] == "sudoku-genai")
-    by_key = {(h["path"], h["name"]): h["value"] for h in static["headers"]}
-    assert by_key[("/index.html", "Cache-Control")] == "no-cache"
-    assets = by_key[("/assets/*", "Cache-Control")]
-    assert "immutable" in assets and "max-age=31536000" in assets
-    # the BFF owns /api/* cache semantics — no conflicting static rule
-    assert ("/api/*", "Cache-Control") not in by_key
+def test_render_cache_classes_via_app_constants():
+    """The retired blueprint's index-no-cache/assets-immutable rules now live
+    as the SPA_DOC/ASSET constants applied by api_guard (behaviour is pinned
+    response-by-response in test_spa_serving.py)."""
+    assert SPA_DOC_CACHE_CONTROL == "no-cache"
+    assert SPA_ASSET_CACHE_CONTROL == "public, max-age=31536000, immutable"
+    # /api policy is untouched by the split
+    assert API_SECURITY_HEADERS["Cache-Control"] == "no-store"
+    assert API_SECURITY_HEADERS["Pragma"] == "no-cache"
 
 
 def test_render_blueprint_has_no_cors_rules(render: dict):

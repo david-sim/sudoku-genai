@@ -95,11 +95,12 @@ def read_cookie(request: Request, name: str) -> str | None:
 # --- response security-header policy (§6.5, REQ-021/REQ-083) ------------------
 
 # Single source of truth for the BFF middleware (app.main) and the blueprint
-# parity test. Byte-identical to the approved string in docs/ARCHITECTURE.md
-# §6.5 and the render.yaml static-service rule (test_security_headers asserts
-# both). `worker-src`/`child-src` are intentionally absent: same-origin module
-# workers fall back to `script-src 'self'`, which is exactly how Vite emits the
-# production puzzle-generation worker chunk (`new Worker(new URL(...))`).
+# parity tests. Byte-identical to the approved string in docs/ARCHITECTURE.md
+# §6.5; since the single-service fallback (T-052) the app itself applies it to
+# every response, API **and** SPA — there is no separate static-service header
+# rule anymore. `worker-src`/`child-src` are intentionally absent: same-origin
+# module workers fall back to `script-src 'self'`, which is exactly how Vite
+# emits the production puzzle-generation worker chunk (`new Worker(new URL(...))`).
 CSP_POLICY = (
     "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' "
     "data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; "
@@ -107,10 +108,12 @@ CSP_POLICY = (
     "upgrade-insecure-requests"
 )
 
-# Baseline headers on **every** BFF response (success, redirect, error). The BFF
-# only ever serves /api/* JSON/redirects — SPA/HTML documents come from the
-# static origin with the §6.5 policy via render.yaml. ``Referrer-Policy`` here
-# is ``no-referrer``, strictly stronger than the §6.5 document baseline
+# Baseline headers on **every** BFF response (success, redirect, error). Since
+# the single-service fallback (T-052/T-053, §16.10.2.2) this app also serves
+# the SPA, so `app.main.api_guard` overrides the cache class per path:
+# /api/* keeps these `no-store`/`Pragma` values unchanged; SPA documents and
+# assets get SPA_DOC/ASSET_CACHE_CONTROL below. ``Referrer-Policy`` here is
+# ``no-referrer``, strictly stronger than the §6.5 document baseline
 # (``strict-origin-when-cross-origin``); the stricter value is pinned by the
 # existing error-envelope contract (tests/test_error_envelope.py) and never
 # weakens the approved posture.
@@ -125,6 +128,16 @@ API_SECURITY_HEADERS: dict[str, str] = {
     "Cache-Control": "no-store",
     "Pragma": "no-cache",
 }
+
+# --- SPA cache classes (single-service fallback, T-052/T-053) ------------------
+# Byte-identical to the retired static-service blueprint rules (index.html
+# no-cache; content-hashed /assets/* immutable one year). api_guard applies
+# them by request path: documents/shell -> SPA_DOC_CACHE_CONTROL (revalidate
+# every load so deploys land immediately), real hashed assets ->
+# SPA_ASSET_CACHE_CONTROL (+ Pragma removed — it is an API-compat header with
+# no meaning for cacheable documents). /api/* keeps no-store + Pragma above.
+SPA_DOC_CACHE_CONTROL = "no-cache"
+SPA_ASSET_CACHE_CONTROL = "public, max-age=31536000, immutable"
 
 # HSTS max-age (seconds) — §6.5: prod HTTPS only. In production the config
 # loader fail-closes on non-https APP_ORIGIN/SUPABASE_URL, so

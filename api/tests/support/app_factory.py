@@ -106,8 +106,12 @@ def _key() -> bytes:
     return base64.b64decode(generate_key_b64())
 
 
-def build_bundle(**overrides) -> Bundle:
-    """config overrides: app_origin, limits-free; everything else faked."""
+def build_bundle(*, static_dir=None, **overrides) -> Bundle:
+    """config overrides: app_origin, limits-free; everything else faked.
+
+    ``static_dir`` (T-053): passed through to ``create_app`` for single-service
+    SPA tests (Path to a fake dist, or None to keep API-only behaviour).
+    """
     clock = FakeClock()
     db = FakeDb()
     sb = FakeSupabase(clock)
@@ -128,7 +132,8 @@ def build_bundle(**overrides) -> Bundle:
         service_key=config.supabase_service_role_key,
         transport=sb.transport,
     )
-    app = create_app(config=config, db=db, gateway=gateway, cipher=cipher, clock=clock)
+    app = create_app(config=config, db=db, gateway=gateway, cipher=cipher,
+                     clock=clock, static_dir=static_dir)
     client = TestClient(app, base_url=APP_ORIGIN)
     return Bundle(client=client, app=app, db=db, sb=sb, clock=clock, config=config,
                   cipher=cipher)

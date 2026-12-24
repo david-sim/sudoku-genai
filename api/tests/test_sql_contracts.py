@@ -3,8 +3,9 @@
 These run with NO database, NO Docker and NO external services: they assert the
 security-critical invariants that the migrations and deployment descriptors must
 keep (RLS force-enabled, role attributes, SECURITY (IN)DEFINER placement,
-payload/cap constants, no tombstones, no secret material, /api/* rewrite order).
-Behavioural proof lives in supabase/tests/ (pgTAP + local integration runner).
+payload/cap constants, no tombstones, no secret material, single-service
+blueprint topology since T-053). Behavioural proof lives in supabase/tests/
+(pgTAP + local integration runner).
 """
 
 from __future__ import annotations
@@ -69,16 +70,21 @@ def test_no_anon_table_grants(migration_files: dict[str, str]) -> None:
             assert " to anon" not in low, line
 
 
-# --- role boundary (§16.10.4) --------------------------------------------------------
+# --- role boundary (§16.10.4, A-13 as merged by T-046) ------------------------
 
 
 def test_bff_private_role_attributes(migration_files: dict[str, str]) -> None:
+    """A-13 (T-046): bff_private IS the BFF's direct-connection role, so it is
+    created `login` with `password null` (secret set out-of-band); the
+    least-privilege attributes and the role-level search_path pin stand."""
     role = migration_files["20261221120200_bff_private_role.sql"].lower()
-    assert "nologin" in role
+    assert "login" in role
+    assert "password null" in role
     assert "nosuperuser" in role
     assert "nobypassrls" in role
     assert "noreplication" in role
     assert "nocreatedb" in role
+    assert "nocreaterole" in role
     assert "alter role bff_private set search_path = ''" in role
     # password NEVER embedded
     assert not re.search(r"identified by|password\s+'", role), "role password in repo"
@@ -90,13 +96,21 @@ def code_only(text: str) -> str:
 
 
 def test_definer_helpers_are_exactly_two(migration_files: dict[str, str]) -> None:
+    """ADR-10/A-13 (T-042/T-046): the defowner role and ownership transfer are
+    gone (Supabase 42501); both helpers stay SECURITY DEFINER owned by
+    `postgres`, with the search_path pin moved INTO the bodies
+    (set_config('search_path','',true)) — EXECUTE only to bff_private."""
     role = code_only(migration_files["20261221120200_bff_private_role.sql"])
     assert role.count("security definer") == 2
     assert "app_private.get_profile_status" in role
     assert "app_private.begin_account_deletion" in role
-    # both definer functions pin search_path and only exist for the helper owner role
-    assert role.count("set search_path = ''") >= 2
-    assert "owner to app_private_defowner" in role
+    # role-level pin stands (one) + body-level pins replace the two function
+    # attributes (ADR-10): set_config('search_path', '', true) exactly twice.
+    assert "alter role bff_private set search_path = ''" in role
+    assert role.count("set_config('search_path', '', true)") == 2
+    # A-13: no ownership transfer, no dedicated defowner role anywhere.
+    assert "owner to" not in role, "A-13 removed ownership transfer"
+    assert "app_private_defowner" not in role, "defowner role was removed (A-13)"
 
 
 def test_rpc_functions_are_invoker_pinned(migration_files: dict[str, str]) -> None:
@@ -258,38 +272,47 @@ def render(render_raw: str) -> dict:
     return yaml.safe_load(render_raw)
 
 
-def test_render_services_and_cron_jobs(render: dict) -> None:
+def test_render_single_service_topology(render: dict) -> None:
+    """T-053: exactly ONE web service; the static site, rewrite routes and CDN
+    header rules are removed (SA-13), and the SA-11-deferred cron jobs are
+    absent from the blueprint."""
     services = render["services"]
-    by_name = {s["name"]: s for s in services}
-    assert set(by_name) == {
-        "sudoku-genai-api", "sudoku-genai",
-        "sudoku-genai-maintenance-cleanup",
-        "sudoku-genai-maintenance-retry-deletions",
-        "sudoku-genai-maintenance-cleanup-inactive",
-    }
-    assert [s["type"] for s in services if s["type"] == "cron"] == ["cron"] * 3
-    api, static = by_name["sudoku-genai-api"], by_name["sudoku-genai"]
-    assert api["runtime"] == "python" and api["type"] == "web"
-    assert api.get("region") == static.get("region", "frankfurt") == "frankfurt"
-    assert static["runtime"] == "static"
-    assert static["staticPublishPath"] == "./dist"
-    assert render.get("databases") == []          # no Render Postgres (Option C)
+    assert [s["name"] for s in services] == ["sudoku-genai-api"]
+    api = services[0]
+    assert api["type"] == "web" and api["runtime"] == "python"
+    assert api["region"] == "frankfurt" and api["plan"] == "free"
+    assert not [s for s in services if s.get("runtime") == "static"]
+    assert not [s for s in services if s.get("type") == "cron"]
+    assert "rootDir" not in api          # repo root: npm build + api/ install
+    for removed in ("routes", "headers", "staticPublishPath"):
+        assert removed not in api, removed
+    assert render.get("databases") == []  # no Render Postgres (Option C)
 
 
-def test_render_api_rewrite_precedes_spa_fallback(render: dict) -> None:
-    static = next(s for s in render["services"] if s["name"] == "sudoku-genai")
-    rewrites = [r for r in static["routes"] if r.get("type") == "rewrite"]
-    api_rules = [i for i, r in enumerate(rewrites) if r["source"] == "/api/*"]
-    spa_rules = [i for i, r in enumerate(rewrites) if r["destination"] == "/index.html"]
-    assert api_rules and spa_rules
-    assert api_rules[0] < spa_rules[0], "/api/* rewrite must come first (first-match wins)"
-    dest = rewrites[api_rules[0]]["destination"]
-    assert dest == "https://sudoku-genai-api.onrender.com/api/*"
-    assert "*" in dest  # subpath passthrough
+def test_render_no_rewrite_routes_fallback_is_app_level(render: dict) -> None:
+    """SA-13: the rewrite proxy is gone; the same-origin invariant now lives
+    inside the app (api/app/static.py mount + main.py 404 handler), which the
+    blueprint must not duplicate."""
+    for svc in render["services"]:
+        assert "routes" not in svc, svc["name"]
+    assert (REPO_ROOT / "api" / "app" / "static.py").is_file()
+    main_src = (REPO_ROOT / "api" / "app" / "main.py").read_text(encoding="utf-8")
+    assert "resolve_dist_dir" in main_src and "mount_spa" in main_src
+    api = render["services"][0]
+    env = {e["key"]: e.get("value") for e in api["envVars"]}
+    # one origin serves SPA + /api: APP_ORIGIN IS this service's deployed host
+    assert env["APP_ORIGIN"] == "https://sudoku-genai.onrender.com"
+    assert api["startCommand"] == (
+        "uvicorn app.main:app --app-dir api --host 0.0.0.0 --port ${PORT}"
+    )
+    assert api["buildCommand"] == (
+        "npm ci && npm run build && cd api && python -m pip install "
+        "--require-hashes -r requirements.lock"
+    )
 
 
 def test_render_single_service_fallback_documented(render_raw: str) -> None:
-    assert "SINGLE-SERVICE FALLBACK" in render_raw
+    assert "SINGLE-SERVICE" in render_raw.upper()
     assert "16.10.2" in render_raw
 
 
@@ -301,6 +324,12 @@ def test_render_secrets_sync_false(render: dict) -> None:
         "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "SESSION_ENCRYPTION_KEY",
         "IP_HASH_KEY",
     }
+    non_secret_keys = {
+        "APP_ENV", "APP_ORIGIN", "SUPABASE_URL", "SUPABASE_PROJECT_REF",
+        "SESSION_ENCRYPTION_KEY_ID", "BFF_DB_HOST", "BFF_DB_PORT",
+        "BFF_DB_NAME", "BFF_DB_USER", "PYTHON_VERSION",
+    }
+    assert set(env) == secret_keys | non_secret_keys  # no silent env drift
     for key in secret_keys:
         assert key in env, key
         assert env[key].get("sync") is False, f"{key} must be prompted, not stored"
@@ -311,18 +340,21 @@ def test_render_secrets_sync_false(render: dict) -> None:
             assert key not in secret_keys
 
 
-def test_render_security_headers(render: dict) -> None:
-    static = next(s for s in render["services"] if s["name"] == "sudoku-genai")
-    headers = {h["name"]: h["value"] for h in static["headers"]}
-    csp = headers["Content-Security-Policy"]
-    assert "unsafe-inline" not in csp and "unsafe-eval" not in csp
-    assert "default-src 'self'" in csp and "frame-ancestors 'none'" in csp
-    assert headers["X-Content-Type-Options"] == "nosniff"
-    assert "max-age=31536000" in headers["Strict-Transport-Security"]
-    assert headers["X-Frame-Options"] == "DENY"
-    idx = [h for h in static["headers"] if h["path"] == "/index.html"
-           and h["name"] == "Cache-Control"]
-    assert idx and idx[0]["value"] == "no-cache"
+def test_render_header_policy_is_app_owned(render: dict) -> None:
+    """Single service (T-053): no CDN header rules exist anymore — api_guard
+    applies §6.5 + the cache classes in-app. The cache-class VALUES are
+    pinned via the new app.security constants here; per-response behaviour is
+    pinned in test_spa_serving.py cases 1/2/5."""
+    for svc in render["services"]:
+        assert "headers" not in svc, svc["name"]
+    from app.security import SPA_ASSET_CACHE_CONTROL, SPA_DOC_CACHE_CONTROL
+    assert SPA_DOC_CACHE_CONTROL == "no-cache"          # ex /index.html rule
+    assert SPA_ASSET_CACHE_CONTROL == (                 # ex /assets/* rule
+        "public, max-age=31536000, immutable"
+    )
+    csp_src = (REPO_ROOT / "api" / "app" / "security.py").read_text(encoding="utf-8")
+    assert "unsafe-inline" not in csp_src and "unsafe-eval" not in csp_src
+    assert "default-src 'self'" in csp_src and "frame-ancestors 'none'" in csp_src
 
 
 def test_pytap_suites_exist_with_plans() -> None:
@@ -397,10 +429,17 @@ def test_r1_saved_sessions_update_is_column_narrow(migration_files: dict[str, st
 
 
 def test_r2_helper_update_deleting_only(migration_files: dict[str, str]) -> None:
+    """R2 (re-pinned T-053 for A-13/T-046): with the defowner role and its
+    profiles policies removed, the 'deleting' gate lives in the helper body
+    itself — the ONLY profile write in this migration sets status='deleting',
+    and no helper-side policy/WITH-CHECK machinery remains anywhere."""
     role = flat(migration_files["20261221120200_bff_private_role.sql"])
-    assert "with check (status = 'deleting');" in role
+    assert "set status = 'deleting'," in role
+    assert "update public.profiles" in role
+    assert "create policy" not in role, "A-13: no helper policies in this migration"
+    assert "with check" not in role
     assert "in ('active', 'deleting')" not in role, \
-        "defowner profiles UPDATE must allow only the 'deleting' transition"
+        "no broader status transition is writable from app paths"
 
 
 def test_r4_ciphertext_lower_bound(migration_files: dict[str, str]) -> None:
@@ -411,55 +450,38 @@ def test_r4_ciphertext_lower_bound(migration_files: dict[str, str]) -> None:
     assert private.count("between 31 and 4096") == 1       # PKCE verifier
 
 
-# --- SA-11 (T-036): retention maintenance must actually run on a schedule ---
+# --- SA-11 (T-036, deferred T-048; single-service layout T-053) -----------------
 
 
-def test_render_cron_maintenance_contract(render: dict) -> None:
-    api = next(s for s in render["services"] if s["name"] == "sudoku-genai-api")
-    crons = [s for s in render["services"] if s["type"] == "cron"]
-    assert {c["name"] for c in crons} == {
-        "sudoku-genai-maintenance-cleanup",
-        "sudoku-genai-maintenance-retry-deletions",
-        "sudoku-genai-maintenance-cleanup-inactive",
-    }
-    schedules = {
-        "python -m maintenance cleanup": "0 3 * * *",          # daily 03:00 UTC
-        "python -m maintenance retry-deletions": "30 3 * * *",  # daily 03:30 UTC
-        "python -m maintenance cleanup-inactive": "0 4 * * 0",  # Sun 04:00 UTC
-    }
-    secret_keys = {
-        "SUPABASE_ANON_KEY", "SUPABASE_SERVICE_ROLE_KEY",
-        "SUPABASE_DB_PASSWORD", "GOOGLE_CLIENT_ID",
-        "GOOGLE_CLIENT_SECRET", "SESSION_ENCRYPTION_KEY", "IP_HASH_KEY",
-    }
-    for cron in crons:
-        assert cron["command"] in schedules, cron["name"]
-        assert cron["schedule"] == schedules[cron["command"]], cron["name"]
-        assert re.fullmatch(r"[\d*,/ ]+", cron["schedule"]), cron["name"]
-        assert cron["runtime"] == "python"
-        assert cron["region"] == api["region"] == "frankfurt"
-        assert cron["rootDir"] == "api"
-        # SA-06 parity: identical hash-locked install; no test tooling in prod
-        assert cron["buildCommand"] == api["buildCommand"]
-        assert cron["buildCommand"].startswith(
-            "python -m pip install --require-hashes")
-        # the fail-closed loader needs the full environment; secrets are
-        # dashboard-prompted (sync: false), never literal values
-        env = {e["key"]: e for e in cron["envVars"]}
-        assert set(env) == {e["key"] for e in api["envVars"]}
-        for key, entry in env.items():
-            if key in secret_keys:
-                assert entry.get("sync") is False and "value" not in entry, key
-            else:
-                assert "sync" not in entry, key
-        assert env["BFF_DB_USER"]["value"] == "bff_private"  # least privilege
-    assert render.get("databases") == []
+def test_render_crons_absent_bff_env_pins(render: dict) -> None:
+    """SA-11 deferral stands after the single-service cutover: no cron
+    services in the blueprint (documented in the render.yaml header), the
+    maintenance CLI stays in-repo, and the one web service keeps the
+    least-privilege + fail-closed environment pins."""
+    crons = [s for s in render["services"] if s.get("type") == "cron"]
+    assert crons == [], "maintenance scheduling was deferred (SA-11, T-048)"
+    assert "SA-11" in (REPO_ROOT / "render.yaml").read_text(encoding="utf-8")
+    assert (REPO_ROOT / "api" / "maintenance").is_dir()  # CLI retained
+
+    api = render["services"][0]
+    env = {e["key"]: e.get("value") for e in api["envVars"]}
+    assert env["BFF_DB_USER"] == "bff_private"           # least privilege
+    assert env["APP_ENV"] == "production"
+    assert env["SESSION_ENCRYPTION_KEY_ID"] == "1"
+    assert env["PYTHON_VERSION"] == "3.12"
+    assert env["BFF_DB_PORT"] == "5432"
+    assert env["BFF_DB_NAME"] == "postgres"
+    assert env["BFF_DB_HOST"].startswith("db.")
+    assert env["SUPABASE_URL"].startswith("https://")
+    assert api["autoDeployTrigger"] == "off"
 
 
-def test_render_cron_commands_carry_no_secrets(render: dict) -> None:
-    for cron in (s for s in render["services"] if s["type"] == "cron"):
-        cmd = cron["command"]
-        assert cmd.startswith("python -m maintenance "), cmd
-        # commands are fixed module invocations: no inline credentials,
-        # no DSN material, no extra flags
-        assert "://" not in cmd and "@" not in cmd and "--" not in cmd, cmd
+def test_render_commands_carry_no_secrets(render: dict) -> None:
+    """Every service command is a fixed install/serve invocation: no inline
+    credentials, no DSN material, no secret-shaped values."""
+    for svc in render["services"]:
+        for key in ("buildCommand", "startCommand", "command"):
+            cmd = svc.get(key) or ""
+            assert "://" not in cmd, (svc["name"], key)
+            assert "@" not in cmd, (svc["name"], key)
+            assert "password" not in cmd.lower(), (svc["name"], key)

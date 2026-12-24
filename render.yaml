@@ -1,55 +1,68 @@
 # =============================================================================
-# sudoku-genai — Render Blueprint (Option C: Static Site + FastAPI BFF)
-# T-003 platform foundation. DESIGN ARTIFACT — NOT applied/deployed by this
-# task (no external calls performed).
+# sudoku-genai — Render Blueprint (SINGLE-SERVICE fallback, ACTIVE)
+# T-052 design / T-053 implementation. DESIGN ARTIFACT — NOT applied/deployed
+# by this task (no external calls performed).
 #
 # Design authority: docs/ARCHITECTURE.md §2.1 (topology), §6.5 (headers),
-#   TECHNICAL_SPEC.md §16.10.2. Blueprint syntax per render.com/docs/blueprint-spec
-#   (verified 2026-12-21; re-verified + machine-validated against the official
-#   Blueprint JSON schema render.com/schema/render.yaml.json on 2026-12-24, T-048).
+#   TECHNICAL_SPEC.md §16.10.2 / §16.10.2.2 (single-service fallback).
+#   Blueprint syntax per render.com/docs/blueprint-spec (verified 2026-12-21;
+#   machine-validated against the official Blueprint JSON schema
+#   render.com/schema/render.yaml.json on 2026-12-24, T-048).
 #   `autoDeployTrigger: 'off'` is the current no-auto-deploy field (`autoDeploy`
 #   is the deprecated one) and stays quoted so YAML-1.1 parsers cannot coerce
-#   the bare word `off` into a boolean;
-#   regions oregon|ohio|virginia|frankfurt|singapore;
-#   static routes `rewrite` destinations may be full public URLs; Render
-#   Blueprints do NOT support ${...} value interpolation, so the BFF URL in the
-#   rewrite destination is the literal service subdomain — the actual hosts are
-#   now confirmed (T-050, see DEPLOYED HOSTS below) and kept in sync with the
-#   APP_ORIGIN of the BFF.
+#   the bare word `off` into a boolean; regions
+#   oregon|ohio|virginia|frankfurt|singapore.
+#
+# WHY SINGLE-SERVICE (SA-13, T-050/T-052): the two-service layout (Render
+#   Static Site + `/api/*` rewrite proxy to the BFF) FAILED the live rewrite
+#   verification — the proxy rewrote the Host/Origin seen by the BFF, breaking
+#   the TrustedHost gate and the exact-Origin CSRF invariant (§5.3, §16.10.3.3,
+#   REQ-021/REQ-040). Per the approved fallback (same security properties, one
+#   origin), the FastAPI app now serves BOTH /api/* and the built SPA (dist/)
+#   from a single web service: `api/app/static.py` mounts dist/ and the 404
+#   handler answers non-API GET/HEAD misses with index.html; `api_guard`
+#   (api/app/security.py + api/app/main.py) applies the §6.5 header policy and
+#   the cache-class split (api no-store / documents no-cache / assets
+#   immutable) on every response. The retired static site's CDN header rules
+#   are therefore DELIBERATELY ABSENT here — the app owns all headers.
 #
 # DEPLOYED HOSTS (actual *.onrender.com hosts, confirmed at blueprint apply in
-#   T-050 — keep these in sync with the service blocks further down):
-#     static site (service `name: sudoku-genai`)     → https://sudoku-genai-nl7w.onrender.com
-#       This is the single public origin; it is the value of the BFF's
-#       APP_ORIGIN below (REQ-021 / REQ-040 same-origin invariant).
+#   T-050 — keep these in sync with the service block below):
 #     BFF / FastAPI (service `name: sudoku-genai-api`) → https://sudoku-genai.onrender.com
-#       This is the /api/* rewrite destination of the static site below.
+#       Single public origin for SPA + API. APP_ORIGIN below equals it
+#       (same-origin invariant, REQ-021/REQ-040). Do NOT rename the `name:`
+#       field — Render treats it as the identity key for the existing service.
+#     Static site (former service `name: sudoku-genai` → sudoku-genai-nl7w
+#       .onrender.com): REMOVED by this blueprint (T-053). Blueprint apply
+#       decommissions it; the old host must NOT be relied upon after the
+#       single-service deploy (orchestrator-managed rollout + DNS-free cut
+#       because the app origin is already the confirmed BFF host).
 #
-#   SERVICE-NAME DISCREPANCY (why the hosts do NOT mirror the `name:` fields):
-#   Render assigned the plain `sudoku-genai` subdomain to the BFF even though
-#   render.yaml names that service `sudoku-genai-api`, and instead appended a
-#   random `-nl7w` suffix to the static service `sudoku-genai`. Consequently the
-#   BFF is reachable at sudoku-genai.onrender.com (NOT sudoku-genai-api.onrender.com)
-#   and the static site at sudoku-genai-nl7w.onrender.com (NOT sudoku-genai.onrender.com).
-#   Do NOT rename the `name:` fields — Render treats them as the identity key for
-#   existing resources, so renaming would orphan the already-deployed services;
-#   the URLs above are the authoritative reachable hosts.
+# Build note: rootDir is INTENTIONALLY ABSENT — the build runs at the REPO
+#   ROOT so `npm ci && npm run build` can produce dist/ (Vite), then the
+#   hash-pinned Python install happens in api/. `rootDir: api` would hide
+#   package.json and the SPA sources. The start command uses uvicorn
+#   `--app-dir api` so `app.main` (and `lib.*`) resolve without rootDir.
+#
+# SA-06 (T-025): production installs ONLY the runtime dependency set from the
+#   hash-pinned lockfile (api/requirements.lock, pip-compile --generate-hashes).
+#   Test tooling lives in requirements-test.txt/.lock and is never installed
+#   here; --require-hashes makes every artifact integrity-checked + reproducible.
 #
 # SA-11 SCHEDULING DEFERRED (user decision, T-048 follow-up 2026-12-24): the
 #   three maintenance jobs (cleanup / retry-deletions / cleanup-inactive;
-#   REQ-081/REQ-088/REQ-092) were REMOVED from this Blueprint for the first
-#   launch — Render cron jobs have no free plan (spec cronPlan starts at
-#   0.5c-512mb, billed per run). The Python maintenance CLI (api/maintenance)
-#   stays in the codebase, unchanged; run it manually or re-add it under a
-#   free scheduler once that decision lands. Until then the scheduled-execution
-#   guarantee of REQ-081..084/091 is NOT met by infrastructure — track as an
-#   open item (orchestrator/QA).
+#   REQ-081/REQ-088/REQ-092) are NOT in this Blueprint for the first launch —
+#   Render cron jobs have no free plan (spec cronPlan starts at 0.5c-512mb,
+#   billed per run). The Python maintenance CLI (api/maintenance) stays in the
+#   codebase, unchanged; run it manually or re-add it under a free scheduler
+#   once that decision lands. Until then the scheduled-execution guarantee of
+#   REQ-081..084/091 is NOT met by infrastructure — track as an open item
+#   (orchestrator/QA).
 #
 # Region note: the provisioned platform facts (task assignment 2026-12-21) are
-#   Supabase eu-west-1 (ref pijsryregejdyjwbzeym) + Render Frankfurt (EU Central).
-#   This supersedes the earlier *proposed* virginia/us-east-1 pairing in
-#   ARCHITECTURE §16.10.4 — same-region colocation; privacy notice must state
-#   EU regions (REQ-080).
+#   Supabase eu-west-1 (ref pijsryregejdyjwbzeym) + Render Frankfurt (EU
+#   Central). Same-region colocation; privacy notice must state EU regions
+#   (REQ-080).
 #
 # NO SECRETS live in this file: secret vars use `sync: false` (prompted in the
 #   Render dashboard at blueprint creation; stored only server-side). Values
@@ -58,7 +71,8 @@
 
 services:
   # ---------------------------------------------------------------------------
-  # 1) FastAPI BFF (owns /api/* only; same-origin invariant via static rewrite)
+  # Single web service: FastAPI BFF + built SPA on one origin (§16.10.2.2).
+  # No second service, no runtime: static, no rewrite routes, no CDN headers.
   # ---------------------------------------------------------------------------
   - type: web
     name: sudoku-genai-api
@@ -68,22 +82,17 @@ services:
                                       # spins down, no SLA — production requires
                                       # an upgraded plan + the FT risk-acceptance
                                       # record; no 99.9%/backup claims.
-    rootDir: api                      # app code lives in api/ (app/ arrives with T-028)
-    # SA-06 (T-025): production installs ONLY the runtime dependency set from the
-    # hash-pinned lockfile (api/requirements.lock, pip-compile --generate-hashes).
-    # Test tooling lives in requirements-test.txt/.lock and is never installed
-    # here; --require-hashes makes every artifact integrity-checked + reproducible.
-    buildCommand: python -m pip install --require-hashes -r requirements.lock
-    # NOTE: `app.main` is implemented by T-028; until then this service is
-    # deployable but intentionally not started in production.
-    startCommand: uvicorn app.main:app --host 0.0.0.0 --port ${PORT}
-    autoDeployTrigger: 'off'            # no push-to-deploy (CI/deploy policy §16.10.8)
+    # rootDir intentionally omitted (repo root): npm build sees package.json /
+    # vite.config.ts / src/, the api install step cds into api/.
+    buildCommand: npm ci && npm run build && cd api && python -m pip install --require-hashes -r requirements.lock
+    startCommand: uvicorn app.main:app --app-dir api --host 0.0.0.0 --port ${PORT}
+    autoDeployTrigger: 'off'          # no push-to-deploy (CI/deploy policy §16.10.8)
     envVars:
       # --- non-secret config ---------------------------------------------------
       - key: APP_ENV
-        value: production               # config loader fail-closed rules tighten (https origins)
+        value: production             # config loader fail-closed rules tighten (https origins)
       - key: APP_ORIGIN
-        value: https://sudoku-genai-nl7w.onrender.com   # actual deployed static origin (T-050); set custom domain before auth enablement
+        value: https://sudoku-genai.onrender.com   # actual deployed BFF host (T-050); single origin serves SPA + /api (T-053); set custom domain before auth enablement
       - key: SUPABASE_URL
         value: https://pijsryregejdyjwbzeym.supabase.co   # non-secret vendor fact
       - key: SUPABASE_PROJECT_REF
@@ -97,101 +106,27 @@ services:
       - key: BFF_DB_NAME
         value: postgres
       - key: BFF_DB_USER
-        value: bff_private              # least-privilege role (migration 3); NEVER postgres/service roles
+        value: bff_private            # least-privilege role (migration 3); NEVER postgres/service roles
       - key: PYTHON_VERSION
         value: "3.12"
+      # --- SPA serving needs NO extra env: api/app/static.py resolves
+      #     <repo-root>/dist by default after `npm run build`; STATIC_DIR /
+      #     DIST_DIR override for non-standard layouts (§16.10.2.2).
       # --- secrets: prompted in dashboard, never stored in repo -----------------
-      - key: SUPABASE_ANON_KEY          # publishable key (server use only)
+      - key: SUPABASE_ANON_KEY        # publishable key (server use only)
         sync: false
       - key: SUPABASE_SERVICE_ROLE_KEY  # secret key — narrow Auth Admin only (ADR/§6.4)
         sync: false
-      - key: SUPABASE_DB_PASSWORD       # bff_private role password (operator-generated out-of-band)
+      - key: SUPABASE_DB_PASSWORD     # bff_private role password (operator-generated out-of-band)
         sync: false
-      - key: GOOGLE_CLIENT_ID           # Google OAuth web client (server env only)
+      - key: GOOGLE_CLIENT_ID         # Google OAuth web client (server env only)
         sync: false
       - key: GOOGLE_CLIENT_SECRET
         sync: false
-      - key: SESSION_ENCRYPTION_KEY     # base64 32-byte AES-256-GCM key (api/lib/crypto.py);
-        sync: false                     # rotate via SESSION_ENCRYPTION_OLD_KEYS + key ids (§16.10.3.1)
-      - key: IP_HASH_KEY                # HMAC key for rate-limit IP hashing (no raw IPs stored)
+      - key: SESSION_ENCRYPTION_KEY   # base64 32-byte AES-256-GCM key (api/lib/crypto.py);
+        sync: false                   # rotate via SESSION_ENCRYPTION_OLD_KEYS + key ids (§16.10.3.1)
+      - key: IP_HASH_KEY              # HMAC key for rate-limit IP hashing (no raw IPs stored)
         sync: false
-
-  # ---------------------------------------------------------------------------
-  # 2) Static site (Vite build on Render CDN) — owns everything except /api/*
-  # ---------------------------------------------------------------------------
-  - type: web
-    name: sudoku-genai
-    runtime: static
-    buildCommand: npm ci && npm run build
-    staticPublishPath: ./dist
-    autoDeployTrigger: 'off'            # manual approval deploy (§16.10.8)
-    routes:
-      # SAME-PATH proxy of /api/* to the BFF. Wildcards in destination carry the
-      # captured subpath through (e.g. /api/v1/sessions/x → <bff>/api/v1/sessions/x).
-      # MUST be listed before the SPA fallback (first-match wins).
-      #
-      # VERIFICATION GATE (§2.1): T-027/T-028 must prove this rewrite faithfully
-      # preserves methods, JSON bodies ≤ 65,536 B, Set-Cookie, Origin/Referer,
-      # query strings, status codes and no-cache behavior BEFORE auth is enabled
-      # outside localhost.
-      #
-      # SINGLE-SERVICE FALLBACK (same security properties, no architecture
-      # change): if the rewrite proxy fails that verification, delete this
-      # static service's /api/* rewrite and deploy ONE Render Web Service
-      # (FastAPI) that serves both /api/* and the built SPA from the same
-      # origin — mounting dist/ and applying the CSP/security headers below
-      # itself (TECHNICAL_SPEC §16.10.2.2; evidence recorded in T-027/T-028).
-      - type: rewrite
-        source: /api/*
-        destination: https://sudoku-genai.onrender.com/api/*   # actual deployed BFF host (confirmed T-050); literal — blueprints have no interpolation
-      # SPA fallback (client-side routing). Static-site rules do not apply when
-      # a real file exists, so hashed assets win over this rule.
-      - type: rewrite
-        source: /*
-        destination: /index.html
-    headers:
-      # Strict CSP — §6.5 / §16.10.8 (no unsafe-inline/unsafe-eval/wildcards).
-      # Verified before auth is enabled anywhere (T-033/T-034).
-      - path: /*
-        name: Content-Security-Policy
-        value: "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'self'; object-src 'none'; upgrade-insecure-requests"
-      - path: /*
-        name: X-Content-Type-Options
-        value: nosniff
-      - path: /*
-        name: Referrer-Policy
-        value: strict-origin-when-cross-origin
-      - path: /*
-        name: Permissions-Policy
-        value: camera=(), microphone=(), geolocation=()
-      - path: /*
-        name: Cross-Origin-Opener-Policy
-        value: same-origin
-      - path: /*
-        name: Cross-Origin-Resource-Policy
-        value: same-origin
-      - path: /*
-        name: Strict-Transport-Security
-        value: max-age=31536000   # add includeSubDomains only after all subdomains are HTTPS-only (§6.5)
-      - path: /*
-        name: X-Frame-Options
-        value: DENY              # legacy defense; frame-ancestors 'none' is authoritative
-      # index.html: never cached (fresh deploys take effect immediately)
-      - path: /index.html
-        name: Cache-Control
-        value: no-cache
-      # content-hashed assets: immutable
-      - path: /assets/*
-        name: Cache-Control
-        value: public, max-age=31536000, immutable
-      # /api/* responses: `Cache-Control: no-store` + `Pragma: no-cache` are set
-      # by the BFF itself (do not add static header rules here — they would
-      # apply to the rewritten origin only after verification; the BFF value is
-      # authoritative; §16.10.3.3). The BFF middleware additionally mirrors the
-      # full CSP/nosniff/Referrer/Permissions/COOP/CORP policy above on every
-      # /api/* response (api/app/security.py — CSP_POLICY; HSTS gated to
-      # production); byte-parity with this blueprint CSP is test-enforced
-      # (api/tests/test_security_headers.py, T-017).
 
 # No Render Postgres: the authoritative datastore is Supabase Postgres (Option C).
 databases: []

@@ -1,6 +1,12 @@
-"""FastAPI application factory (`app.main:app` — Render startCommand, rootDir api).
+"""FastAPI application factory (`app.main:app` — Render startCommand, `--app-dir api`).
 
-Middleware (all `/api/*`): TrustedHost gate rejecting mismatched ``Host``
+Single-service deployment (T-052/T-053, §16.10.2.2): one origin serves `/api/*`
+(auth/data routers) and the built SPA (`dist/` via `app.static.mount_spa`,
+enabled only when an index.html exists). The 404 handler answers non-API,
+non-asset GET/HEAD misses with the SPA shell; every API/asset miss stays the
+JSON error envelope.
+
+Middleware (all responses): TrustedHost gate rejecting mismatched ``Host``
 headers with 400 before anything else sees the request (SA-03 residual —
 ``request.url``/access-log poisoning), X-Request-ID assignment/echo, hard
 65,536-byte body cap enforced from the actual stream before parsing (413), and
@@ -22,11 +28,12 @@ from __future__ import annotations
 import re
 import time
 import uuid
+from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 
 from lib.config import LIMITS, Config, load_config
 from lib.crypto import TokenCipher
@@ -37,8 +44,14 @@ from .errors import ApiError
 from .idempotency import IdempotencyService
 from .ratelimit import RateLimiter
 from .redaction import get_logger, install_logging, safe_fields
-from .security import api_security_headers, check_trusted_host
+from .security import (
+    SPA_ASSET_CACHE_CONTROL,
+    SPA_DOC_CACHE_CONTROL,
+    api_security_headers,
+    check_trusted_host,
+)
 from .session import SessionService, SystemClock
+from .static import is_api_path, is_asset_path, mount_spa, resolve_dist_dir
 from .supabase import DataPlane, SupabaseGateway
 
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -52,6 +65,7 @@ def create_app(
     cipher: Optional[TokenCipher] = None,
     transport=None,
     clock: Optional[SystemClock] = None,
+    static_dir: Optional[Path] = None,
 ) -> FastAPI:
     app = FastAPI(
         title="sudoku-genai BFF",
@@ -60,6 +74,7 @@ def create_app(
         openapi_url=None,
     )
     app.state.ctx = None  # built on startup (or injected immediately for tests)
+    app.state.spa_index = None  # set by mount_spa when a dist build is present
 
     def _build() -> AppContext:
         cfg = config or load_config()
@@ -172,7 +187,19 @@ def create_app(
             response = _error_response(request, exc)
 
         response.headers["X-Request-ID"] = rid
-        for key, value in _security_headers().items():
+        headers = _security_headers()
+        # Cache-class split (T-052/T-053): the same-origin SPA rides on this
+        # app. /api/* keeps no-store + Pragma (unchanged §6.5 API policy);
+        # /assets/* is content-hashed -> immutable; any other (SPA document /
+        # shell fallback) is no-cache revalidation, matching the retired
+        # static-service blueprint rules. Pragma stays only on /api responses.
+        if is_asset_path(request.url.path):
+            headers["Cache-Control"] = SPA_ASSET_CACHE_CONTROL
+            headers.pop("Pragma", None)
+        elif not is_api_path(request.url.path):
+            headers["Cache-Control"] = SPA_DOC_CACHE_CONTROL
+            headers.pop("Pragma", None)
+        for key, value in headers.items():
             response.headers[key] = value
         get_logger().info(
             "bff.access",
@@ -225,6 +252,17 @@ def create_app(
 
     @app.exception_handler(404)
     async def _on_not_found(request: Request, exc):
+        # SPA fallback (single-service, §16.10.2.2): an unknown client-side
+        # route serves index.html and the router resolves it. API/asset misses
+        # and non-GET/HEAD stay the JSON envelope — never the shell.
+        spa_index = app.state.spa_index
+        if (
+            spa_index is not None
+            and request.method in ("GET", "HEAD")
+            and not is_api_path(request.url.path)
+            and not is_asset_path(request.url.path)
+        ):
+            return FileResponse(str(spa_index))
         return _error_response(request, ApiError("NOT_FOUND"))
 
     @app.exception_handler(405)
@@ -233,6 +271,17 @@ def create_app(
 
     app.include_router(routes_auth.router)
     app.include_router(routes_data.router)
+
+    # -- single-service SPA mount (§16.10.2.2) -------------------------------
+    # Registered AFTER the routers: Starlette matches first, so /api/* is never
+    # shadowed by the "/" mount. Absent/partial build -> no mount, JSON 404s.
+    _dist = resolve_dist_dir(static_dir)
+    if _dist is not None:
+        mount_spa(app, _dist)
+    get_logger().info(
+        "bff.spa",
+        extra=safe_fields({"dist": str(_dist) if _dist is not None else None}),
+    )
     return app
 
 
