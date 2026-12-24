@@ -10,10 +10,15 @@ Fail-closed contract (:class:`TokenVerificationError` carries a machine token
 only — never the token, claims or key material):
 
 * compact JWS with exactly three base64url segments,
-* ``alg`` allowlist: ``RS256`` only (``none``/HMAC/other curves rejected),
-* ``kid`` must resolve to a usable RSA key in the JWKS,
+* ``alg`` allowlist: RS256 and ES256 (``none``/HMAC/other curves rejected).
+  ES256 was added because Supabase rotated its JWKS signing key from RSA to
+  ECDSA P-256 (T-065 live vendor verification),
+* ``kid`` must resolve to a usable key whose type matches the token ``alg``
+  (alg/key-type confusion is rejected fail-closed),
 * ``iss``/``aud``/``role``/``sub`` exact match, ``exp``/``nbf`` honoured,
-* RSA-SHA256 signature must verify over the raw ``header.payload`` bytes.
+* the signature must verify over the raw ``header.payload`` bytes: RSA
+  PKCS1v15-SHA256, or ECDSA P-256-SHA256 with the JWS raw ``r||s`` (64 bytes)
+  re-encoded to DER before handing it to ``cryptography``.
 
 SA-09 (T-036) adds :func:`verify_provider_id_token` for the Google ``id_token``
 returned by the TLS-trusted Supabase GoTrue exchange: issuer/audience/exp/nbf/
@@ -31,11 +36,14 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import padding
+from cryptography.hazmat.primitives.asymmetric import ec, padding, utils
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicNumbers
 from cryptography.exceptions import InvalidSignature
 
-ALLOWED_ALGORITHMS = frozenset({"RS256"})
+# RS256 and ES256: Supabase rotated its signing key from RSA to ECDSA P-256,
+# so both are accepted (T-065). Key-type selection below is strictly bound to
+# the token's ``alg`` to prevent alg/key-type confusion.
+ALLOWED_ALGORITHMS = frozenset({"RS256", "ES256"})
 UUID_RE_CHARS = set("0123456789abcdefABCDEF-")
 
 
@@ -101,6 +109,60 @@ def _rsa_public_key(jwk: Mapping[str, Any]):
         raise TokenVerificationError("invalid_jwk") from None
 
 
+def _ec_public_key(jwk: Mapping[str, Any]):
+    """Build an EC P-256 public key from a JWK (ES256, T-065)."""
+    if jwk.get("kty") != "EC" or jwk.get("crv") != "P-256":
+        raise TokenVerificationError("unsupported_key_type")
+    x, y = jwk.get("x"), jwk.get("y")
+    if not isinstance(x, str) or not isinstance(y, str):
+        raise TokenVerificationError("incomplete_jwk")
+    try:
+        nums = ec.EllipticCurvePublicNumbers(
+            int.from_bytes(_b64url_decode(x), "big"),
+            int.from_bytes(_b64url_decode(y), "big"),
+            ec.SECP256R1(),
+        )
+        return nums.public_key()
+    except TokenVerificationError:
+        raise
+    except Exception:
+        raise TokenVerificationError("invalid_jwk") from None
+
+
+def _public_key(jwk: Mapping[str, Any], alg: str):
+    """Resolve the verification key strictly matching ``alg``.
+
+    A token signed ``RS256`` can never be verified with an EC key and vice
+    versa: the JWK key type is bound to the header algorithm (alg/key-type
+    confusion defense).
+    """
+    if alg == "RS256":
+        return _rsa_public_key(jwk)
+    if alg == "ES256":
+        return _ec_public_key(jwk)
+    raise TokenVerificationError("unsupported_alg")
+
+
+def _verify_signature(public_key, alg: str, signing_input: bytes, signature: bytes) -> None:
+    """Dispatch signature verification on ``alg``.
+
+    JWT ES256 signatures are the raw ``r || s`` concatenation (32 + 32 bytes
+    for P-256), while ``cryptography`` verifies DER-encoded ECDSA; convert
+    before calling ``verify``.
+    """
+    if alg == "RS256":
+        public_key.verify(signature, signing_input, _RS256_PKCS1v15(), hashes.SHA256())
+    elif alg == "ES256":
+        if len(signature) != 64:
+            raise TokenVerificationError("malformed_signature")
+        r = int.from_bytes(signature[:32], "big")
+        s = int.from_bytes(signature[32:], "big")
+        der = utils.encode_dss_signature(r, s)
+        public_key.verify(der, signing_input, ec.ECDSA(hashes.SHA256()))
+    else:
+        raise TokenVerificationError("unsupported_alg")
+
+
 def _select_key(jwks: Iterable[Mapping[str, Any]], kid: str | None) -> Mapping[str, Any]:
     keys = [k for k in (jwks or []) if isinstance(k, Mapping)]
     if not keys:
@@ -127,14 +189,18 @@ def verify_access_token(
 ) -> VerifiedClaims:
     """Verify a Supabase access token; return its claims or raise fail-closed."""
     header, claims = decode_unverified(token)
-    if header.get("alg") not in ALLOWED_ALGORITHMS:
+    alg = header.get("alg")
+    if alg not in ALLOWED_ALGORITHMS:
         raise TokenVerificationError("unsupported_alg")
     key = _select_key(jwks, header.get("kid") if isinstance(header.get("kid"), str) else None)
 
     try:
         signing_input, signature = token.encode("ascii").rsplit(b".", 1)
-        _rsa_public_key(key).verify(
-            _b64url_decode(signature.decode("ascii")), signing_input, _RS256_PKCS1v15(), hashes.SHA256()
+        _verify_signature(
+            _public_key(key, alg),
+            alg,
+            signing_input,
+            _b64url_decode(signature.decode("ascii")),
         )
     except InvalidSignature:
         raise TokenVerificationError("signature_failed") from None
@@ -212,20 +278,24 @@ def verify_provider_id_token(
     browser — so no outbound key fetch is introduced. Still fail-closed on
     structure and claims:
 
-    * ``alg`` must be RS256,
+    * ``alg`` must be in ``ALLOWED_ALGORITHMS`` (RS256 or ES256),
     * ``iss`` must equal ``issuer`` (trailing-slash tolerant),
     * ``aud`` (string or list) must contain ``audience``,
     * ``exp`` required and honoured (+leeway), ``nbf`` honoured when present,
     * ``sub`` must be a non-empty, length-bounded string,
     * a ``nonce`` claim is rejected: this flow never sends one, so its presence
       means the token was minted for a different flow,
-    * the RSA signature is checked **when** a ``jwks`` is supplied (optional:
-      offline environments may not have provider keys cached).
+    * the signature is checked **when** a ``jwks`` is supplied (optional:
+      offline environments may not have provider keys cached), using the same
+      alg-bound key selection/verification helpers as ``verify_access_token``
+      (Google id_tokens are RS256 in practice; ES256 works if a provider ever
+      rotates its keys).
 
     ``reason`` strings are machine tokens only — never the token or claims.
     """
     header, claims = decode_unverified(token)
-    if header.get("alg") not in ALLOWED_ALGORITHMS:
+    alg = header.get("alg")
+    if alg not in ALLOWED_ALGORITHMS:
         raise TokenVerificationError("unsupported_alg")
 
     moment = int(now if now is not None else time.time())
@@ -264,11 +334,11 @@ def verify_provider_id_token(
         )
         try:
             signing_input, signature = token.encode("ascii").rsplit(b".", 1)
-            _rsa_public_key(key).verify(
-                _b64url_decode(signature.decode("ascii")),
+            _verify_signature(
+                _public_key(key, alg),
+                alg,
                 signing_input,
-                _RS256_PKCS1v15(),
-                hashes.SHA256(),
+                _b64url_decode(signature.decode("ascii")),
             )
         except InvalidSignature:
             raise TokenVerificationError("signature_failed") from None
