@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, urlparse
 
 from fastapi.testclient import TestClient
 
-from support.app_factory import APP_ORIGIN
+from support.app_factory import APP_ORIGIN, state_from_authorize
 from support.testdata import make_unique_puzzle
 
 
@@ -16,7 +16,8 @@ def login_on(bundle, client, name):
     q = parse_qs(urlparse(resp.headers["location"]).query)
     code = bundle.sb.seed_code(uid, q["code_challenge"][0])
     cb = client.get(
-        "/api/auth/callback", params={"code": code, "state": q["state"][0]},
+        "/api/auth/callback",
+        params={"code": code, "state": state_from_authorize(resp.headers["location"])},
         follow_redirects=False,
     )
     assert cb.status_code == 303, cb.text

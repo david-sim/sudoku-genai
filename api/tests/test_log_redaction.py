@@ -20,6 +20,7 @@ from app import routes_auth
 from app.errors import ApiError
 from app.redaction import redact, safe_fields
 from lib.crypto import aad_for, sha256_hex
+from support.app_factory import state_from_authorize
 
 STATE_CANARY = "CanaryState0123456789abcdefABCDEF-xyz"      # opaque-format
 VERIFIER_CANARY = "CanaryVerifier0123456789abcdefABCDEF9"   # opaque-format
@@ -111,7 +112,8 @@ def test_oauth_flow_never_logs_secrets(bundle, monkeypatch, logging_capture):
     resp = bundle.client.get("/api/auth/start", follow_redirects=False)
     assert resp.status_code == 302
     q = parse_qs(urlparse(resp.headers["location"]).query)
-    assert q["state"] == [STATE_CANARY]
+    # T-062: the state round-trips inside redirect_to, not as a top-level param
+    assert state_from_authorize(resp.headers["location"]) == STATE_CANARY
 
     code = bundle.sb.seed_code(uid, q["code_challenge"][0])
     resp = bundle.client.get(
@@ -145,11 +147,10 @@ def test_oauth_flow_never_logs_secrets(bundle, monkeypatch, logging_capture):
 
 
 def test_callback_failure_logs_no_query_secrets(bundle, logging_capture):
-    bundle.client.get("/api/auth/start", follow_redirects=False)
-    q = parse_qs(
-        urlparse(bundle.client.get("/api/auth/start", follow_redirects=False).headers["location"]).query
-    )
-    state = q["state"][0]
+    # one /start is enough: its state cookie pairs with the state the
+    # authorize URL carries inside redirect_to (T-062)
+    resp = bundle.client.get("/api/auth/start", follow_redirects=False)
+    state = state_from_authorize(resp.headers["location"])
     # valid state cookie, unknown code -> 400 VALIDATION_FAILED detail CODE
     unknown_code = "authcode-unknown00000000000000000000"
     resp = bundle.client.get(

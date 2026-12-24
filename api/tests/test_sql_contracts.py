@@ -477,7 +477,10 @@ def test_render_crons_absent_bff_env_pins(render: dict) -> None:
     assert env["PYTHON_VERSION"] == "3.12"
     assert env["BFF_DB_PORT"] == "5432"
     assert env["BFF_DB_NAME"] == "postgres"
-    assert env["BFF_DB_HOST"].startswith("db.")
+    # T-058/T-060: BFF_DB_HOST is the IPv4 session pooler (Supavisor), reachable
+    # from Render (no IPv6 egress); it is NOT the IPv6-only direct db.<ref> host.
+    assert env["BFF_DB_HOST"].endswith(".pooler.supabase.com"), \
+        "T-058/T-060: BFF_DB_HOST must be the IPv4 session pooler, not the IPv6 direct db.* host"
     assert env["SUPABASE_URL"].startswith("https://")
     assert api["autoDeployTrigger"] == "off"
 

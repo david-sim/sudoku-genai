@@ -237,15 +237,18 @@ def test_vendor_outage_never_leaks_detail(bundle):
     uid = bundle.sb.create_user("alice")
     from urllib.parse import parse_qs, urlparse
 
+    from support.app_factory import state_from_authorize
+
     resp = bundle.client.get("/api/auth/start", follow_redirects=False)
     q = parse_qs(urlparse(resp.headers["location"]).query)
+    state = state_from_authorize(resp.headers["location"])
     code = bundle.sb.seed_code(uid, q["code_challenge"][0])
     bundle.sb.fail_token = True
     out = bundle.client.get(
-        "/api/auth/callback", params={"code": code, "state": q["state"][0]},
+        "/api/auth/callback", params={"code": code, "state": state},
         follow_redirects=False,
     )
     err = assert_envelope(out, "DEPENDENCY_UNAVAILABLE")
     assert out.status_code == 503
     assert "vendor down" not in out.text
-    assert code not in out.text and q["state"][0] not in out.text
+    assert code not in out.text and state not in out.text

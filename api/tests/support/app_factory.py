@@ -20,6 +20,17 @@ APP_ORIGIN = "https://testserver"
 START = datetime(2026, 1, 15, 12, 0, 0, tzinfo=timezone.utc)
 
 
+def state_from_authorize(location: str) -> str:
+    """CSRF state carried by a /api/auth/start Location header.
+
+    GoTrue strips a top-level ``state`` param (T-062), so the BFF embeds the
+    state inside ``redirect_to``; extract it from there, not from the outer
+    authorize query.
+    """
+    q = parse_qs(urlparse(location).query)
+    return parse_qs(urlparse(q["redirect_to"][0]).query)["state"][0]
+
+
 class FakeClock:
     def __init__(self, now: datetime = START) -> None:
         self._now = now
@@ -66,7 +77,7 @@ class Bundle:
         assert resp.status_code == 302, resp.text
         params = parse_qs(urlparse(resp.headers["location"]).query)
         challenge = params["code_challenge"][0]
-        state = params["state"][0]
+        state = state_from_authorize(resp.headers["location"])
         code = self.sb.seed_code(user_id, challenge)
         resp = self.client.get(
             "/api/auth/callback", params={"code": code, "state": state},

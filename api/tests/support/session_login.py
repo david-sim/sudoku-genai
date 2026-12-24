@@ -4,7 +4,7 @@ from urllib.parse import parse_qs, urlparse
 
 from fastapi.testclient import TestClient
 
-from .app_factory import APP_ORIGIN
+from .app_factory import APP_ORIGIN, state_from_authorize
 
 
 def second_client(bundle) -> TestClient:
@@ -20,7 +20,7 @@ def login_as(bundle, client: TestClient, name: str):
     code = bundle.sb.seed_code(uid, q["code_challenge"][0])
     cb = client.get(
         "/api/auth/callback",
-        params={"code": code, "state": q["state"][0]},
+        params={"code": code, "state": state_from_authorize(resp.headers["location"])},
         follow_redirects=False,
     )
     assert cb.status_code == 303, cb.text

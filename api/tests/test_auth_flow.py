@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 
 from app.supabase import pkce_challenge
-from support.app_factory import APP_ORIGIN, START
+from support.app_factory import APP_ORIGIN, START, state_from_authorize
 
 
 def cookie_attr(resp, name):
@@ -31,7 +31,7 @@ def start_login(bundle):
     resp = bundle.client.get("/api/auth/start", follow_redirects=False)
     assert resp.status_code == 302
     q = parse_qs(urlparse(resp.headers["location"]).query)
-    return q["state"][0], q["code_challenge"][0], resp
+    return state_from_authorize(resp.headers["location"]), q["code_challenge"][0], resp
 
 
 def finish(bundle, uid, state, code=None):
@@ -59,8 +59,9 @@ def test_start_redirects_to_supabase_authorize_with_pkce(bundle):
     assert loc.startswith("https://sb.test/auth/v1/authorize?")
     q = parse_qs(urlparse(loc).query)
     assert q["provider"] == ["google"]
-    assert q["redirect_to"] == [APP_ORIGIN + "/api/auth/callback"]
-    assert q["state"] == [state]
+    # T-062: state rides inside redirect_to (GoTrue strips a top-level state)
+    assert q["redirect_to"] == [APP_ORIGIN + "/api/auth/callback?state=" + state]
+    assert "state" not in q
     assert q["code_challenge_method"] == ["S256"]
     assert re.fullmatch(r"[A-Za-z0-9_\-]{43}", q["code_challenge"][0])
     # no credentials in a browser-navigated URL

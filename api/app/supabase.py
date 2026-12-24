@@ -45,16 +45,25 @@ def build_authorize_url(
 ) -> str:
     """Supabase Auth authorize URL for the single enabled provider (Google).
 
-    NOTE (T-027): the exact query parameters for custom-Client-ID PKCE against
-    GoTrue are verified against the live vendor before rollout; they are kept
-    in this single function so a vendor finding is a one-line change. The
+    NOTE (T-027, corrected by T-062): verified against live GoTrue source and
+    behaviour, ``state`` is a reserved OAuth param that GoTrue controls:
+    ExternalProviderRedirect strips ours, issues its own flow-state UUID to the
+    provider, and the PKCE callback redirects back to ``redirect_to`` with only
+    ``?code=...`` appended — our ``state`` never comes back as a top-level
+    param. So the CSRF state is embedded in ``redirect_to`` instead: GoTrue
+    round-trips that URL verbatim (appending ``code`` after our existing
+    query), which is what actually returns ``state`` to the callback. The
+    security model is unchanged: the callback still binds the returned state to
+    the ``__Host-oauth-state`` cookie and to the PKCE verifier. The
     publishable key is deliberately NOT placed in a browser-navigated URL.
     """
+    # ``state`` is an opaque URL-safe value (see new_opaque_value), safe to
+    # inline here; urlencode escapes the whole redirect_to.
+    redirect_to = f"{app_origin.rstrip('/')}/api/auth/callback?state={state}"
     query = urlencode(
         {
             "provider": "google",
-            "redirect_to": f"{app_origin.rstrip('/')}/api/auth/callback",
-            "state": state,
+            "redirect_to": redirect_to,
             "code_challenge": code_challenge,
             "code_challenge_method": "S256",
         }
