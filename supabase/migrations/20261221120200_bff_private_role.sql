@@ -127,13 +127,23 @@ create policy app_helpers_profiles_update
 
 -- Reads only the `status` text for one id (used per-request to gate on
 -- profiles.status = 'active'). Returns NULL when no profile exists.
+--
+-- ADR-10 (Supabase deploy fix): NO `set search_path = ''` function attribute.
+-- On Supabase, a `SET` proconfig attribute makes the ownership transfer at the
+-- bottom of this file fail with `42501 must be able to SET ROLE`, because the
+-- role-setting machinery requires the executor to be able to assume the new
+-- owner. The path is pinned by the FIRST statement of the body instead
+-- (`is_local => true`), which is security-equivalent: every reference below
+-- stays fully schema-qualified and nothing in the body is name-resolved
+-- through a caller-controlled search_path before the pin lands.
 create or replace function app_private.get_profile_status(p_user_id uuid)
 returns text
 language sql
 stable
 security definer
-set search_path = ''
 as $$
+  select pg_catalog.set_config('search_path', '', true);
+
   select p.status
     from public.profiles p
    where p.id = p_user_id
@@ -147,15 +157,21 @@ comment on function app_private.get_profile_status(uuid) is
 -- Returns the number of revoked sessions. Idempotent. Never accepts a caller-
 -- supplied owner other than p_user_id, which the BFF derives only from its
 -- own validated session row (never from client input).
+--
+-- ADR-10: search_path is pinned by the first statement of the block rather
+-- than by a `set search_path = ''` attribute, so the ALTER FUNCTION OWNER TO
+-- app_private_defowner transfer below works on Supabase (see the note on
+-- app_private.get_profile_status).
 create or replace function app_private.begin_account_deletion(p_user_id uuid)
 returns integer
 language plpgsql
 security definer
-set search_path = ''
 as $$
 declare
   v_revoked integer;
 begin
+  perform pg_catalog.set_config('search_path', '', true);
+
   update public.profiles p
      set status = 'deleting',
          updated_at = now()
