@@ -5,12 +5,27 @@
 #
 # Design authority: docs/ARCHITECTURE.md §2.1 (topology), §6.5 (headers),
 #   TECHNICAL_SPEC.md §16.10.2. Blueprint syntax per render.com/docs/blueprint-spec
-#   (verified 2026-12-21): regions oregon|ohio|virginia|frankfurt|singapore;
+#   (verified 2026-12-21; re-verified + machine-validated against the official
+#   Blueprint JSON schema render.com/schema/render.yaml.json on 2026-12-24, T-048).
+#   `autoDeployTrigger: 'off'` is the current no-auto-deploy field (`autoDeploy`
+#   is the deprecated one) and stays quoted so YAML-1.1 parsers cannot coerce
+#   the bare word `off` into a boolean;
+#   regions oregon|ohio|virginia|frankfurt|singapore;
 #   static routes `rewrite` destinations may be full public URLs; Render
 #   Blueprints do NOT support ${...} value interpolation, so the BFF URL in the
 #   rewrite destination is the literal service subdomain — CONFIRM the actual
 #   `*.onrender.com` host at first blueprint apply (T-028) and keep it in sync
 #   with APP_ORIGIN below.
+#
+# SA-11 SCHEDULING DEFERRED (user decision, T-048 follow-up 2026-12-24): the
+#   three maintenance jobs (cleanup / retry-deletions / cleanup-inactive;
+#   REQ-081/REQ-088/REQ-092) were REMOVED from this Blueprint for the first
+#   launch — Render cron jobs have no free plan (spec cronPlan starts at
+#   0.5c-512mb, billed per run). The Python maintenance CLI (api/maintenance)
+#   stays in the codebase, unchanged; run it manually or re-add it under a
+#   free scheduler once that decision lands. Until then the scheduled-execution
+#   guarantee of REQ-081..084/091 is NOT met by infrastructure — track as an
+#   open item (orchestrator/QA).
 #
 # Region note: the provisioned platform facts (task assignment 2026-12-21) are
 #   Supabase eu-west-1 (ref pijsryregejdyjwbzeym) + Render Frankfurt (EU Central).
@@ -44,7 +59,7 @@ services:
     # NOTE: `app.main` is implemented by T-028; until then this service is
     # deployable but intentionally not started in production.
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port ${PORT}
-    autoDeployTrigger: off            # no push-to-deploy (CI/deploy policy §16.10.8)
+    autoDeployTrigger: 'off'            # no push-to-deploy (CI/deploy policy §16.10.8)
     envVars:
       # --- non-secret config ---------------------------------------------------
       - key: APP_ENV
@@ -91,7 +106,7 @@ services:
     runtime: static
     buildCommand: npm ci && npm run build
     staticPublishPath: ./dist
-    autoDeployTrigger: off            # manual approval deploy (§16.10.8)
+    autoDeployTrigger: 'off'            # manual approval deploy (§16.10.8)
     routes:
       # SAME-PATH proxy of /api/* to the BFF. Wildcards in destination carry the
       # captured subpath through (e.g. /api/v1/sessions/x → <bff>/api/v1/sessions/x).
@@ -159,157 +174,6 @@ services:
       # /api/* response (api/app/security.py — CSP_POLICY; HSTS gated to
       # production); byte-parity with this blueprint CSP is test-enforced
       # (api/tests/test_security_headers.py, T-017).
-
-  # ===========================================================================
-  # 3–5) SA-11 (T-036): scheduled retention maintenance — Render Cron Jobs.
-  # REQ-081..REQ-084/REQ-091: the housekeeping purges, the retry-deletions
-  # backstop (account deletion whose vendor call failed, e.g. DELETE /me
-  # deferral) and the 705-day inactivity cleanup MUST actually run on a
-  # schedule. Same hash-locked build as the API (SA-06 parity), same
-  # least-privilege env (no extra vars), counters-only output; the CLI exits
-  # non-zero when work is unfinished so Render job history surfaces it.
-  # Schedules are UTC; staggered so a slow run cannot overlap the next.
-  # No new services/dependencies beyond the platform's own cron capability.
-  # ===========================================================================
-  - type: cron
-    name: sudoku-genai-maintenance-cleanup
-    runtime: python
-    region: frankfurt
-    plan: free                        # matches the API tier (§16.10.5 FT scope)
-    rootDir: api
-    buildCommand: python -m pip install --require-hashes -r requirements.lock
-    schedule: "0 3 * * *"             # daily 03:00 UTC — purge expired housekeeping rows
-    command: python -m maintenance cleanup
-    autoDeployTrigger: off            # deploy policy §16.10.8 parity with the BFF
-    envVars:
-      # identical set to the BFF: load_config() is fail-closed and requires
-      # every var (incl. the OAuth ones) before any job runs.
-      - key: APP_ENV
-        value: production
-      - key: APP_ORIGIN
-        value: https://sudoku-genai.onrender.com
-      - key: SUPABASE_URL
-        value: https://pijsryregejdyjwbzeym.supabase.co
-      - key: SUPABASE_PROJECT_REF
-        value: pijsryregejdyjwbzeym
-      - key: SESSION_ENCRYPTION_KEY_ID
-        value: "1"
-      - key: BFF_DB_HOST
-        value: db.pijsryregejdyjwbzeym.supabase.co
-      - key: BFF_DB_PORT
-        value: "5432"
-      - key: BFF_DB_NAME
-        value: postgres
-      - key: BFF_DB_USER
-        value: bff_private
-      - key: PYTHON_VERSION
-        value: "3.12"
-      - key: SUPABASE_ANON_KEY
-        sync: false
-      - key: SUPABASE_SERVICE_ROLE_KEY
-        sync: false
-      - key: SUPABASE_DB_PASSWORD
-        sync: false
-      - key: GOOGLE_CLIENT_ID
-        sync: false
-      - key: GOOGLE_CLIENT_SECRET
-        sync: false
-      - key: SESSION_ENCRYPTION_KEY
-        sync: false
-      - key: IP_HASH_KEY
-        sync: false
-
-  - type: cron
-    name: sudoku-genai-maintenance-retry-deletions
-    runtime: python
-    region: frankfurt
-    plan: free
-    rootDir: api
-    buildCommand: python -m pip install --require-hashes -r requirements.lock
-    schedule: "30 3 * * *"            # daily 03:30 UTC — retry deferred deletions
-    command: python -m maintenance retry-deletions
-    autoDeployTrigger: off
-    envVars:
-      - key: APP_ENV
-        value: production
-      - key: APP_ORIGIN
-        value: https://sudoku-genai.onrender.com
-      - key: SUPABASE_URL
-        value: https://pijsryregejdyjwbzeym.supabase.co
-      - key: SUPABASE_PROJECT_REF
-        value: pijsryregejdyjwbzeym
-      - key: SESSION_ENCRYPTION_KEY_ID
-        value: "1"
-      - key: BFF_DB_HOST
-        value: db.pijsryregejdyjwbzeym.supabase.co
-      - key: BFF_DB_PORT
-        value: "5432"
-      - key: BFF_DB_NAME
-        value: postgres
-      - key: BFF_DB_USER
-        value: bff_private
-      - key: PYTHON_VERSION
-        value: "3.12"
-      - key: SUPABASE_ANON_KEY
-        sync: false
-      - key: SUPABASE_SERVICE_ROLE_KEY
-        sync: false
-      - key: SUPABASE_DB_PASSWORD
-        sync: false
-      - key: GOOGLE_CLIENT_ID
-        sync: false
-      - key: GOOGLE_CLIENT_SECRET
-        sync: false
-      - key: SESSION_ENCRYPTION_KEY
-        sync: false
-      - key: IP_HASH_KEY
-        sync: false
-
-  - type: cron
-    name: sudoku-genai-maintenance-cleanup-inactive
-    runtime: python
-    region: frankfurt
-    plan: free
-    rootDir: api
-    buildCommand: python -m pip install --require-hashes -r requirements.lock
-    schedule: "0 4 * * 0"             # Sundays 04:00 UTC — 705-day inactivity purge
-    command: python -m maintenance cleanup-inactive
-    autoDeployTrigger: off
-    envVars:
-      - key: APP_ENV
-        value: production
-      - key: APP_ORIGIN
-        value: https://sudoku-genai.onrender.com
-      - key: SUPABASE_URL
-        value: https://pijsryregejdyjwbzeym.supabase.co
-      - key: SUPABASE_PROJECT_REF
-        value: pijsryregejdyjwbzeym
-      - key: SESSION_ENCRYPTION_KEY_ID
-        value: "1"
-      - key: BFF_DB_HOST
-        value: db.pijsryregejdyjwbzeym.supabase.co
-      - key: BFF_DB_PORT
-        value: "5432"
-      - key: BFF_DB_NAME
-        value: postgres
-      - key: BFF_DB_USER
-        value: bff_private
-      - key: PYTHON_VERSION
-        value: "3.12"
-      - key: SUPABASE_ANON_KEY
-        sync: false
-      - key: SUPABASE_SERVICE_ROLE_KEY
-        sync: false
-      - key: SUPABASE_DB_PASSWORD
-        sync: false
-      - key: GOOGLE_CLIENT_ID
-        sync: false
-      - key: GOOGLE_CLIENT_SECRET
-        sync: false
-      - key: SESSION_ENCRYPTION_KEY
-        sync: false
-      - key: IP_HASH_KEY
-        sync: false
 
 # No Render Postgres: the authoritative datastore is Supabase Postgres (Option C).
 databases: []
